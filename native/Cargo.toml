@@ -1,6 +1,6 @@
 [package]
 name = "jdw"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Project state, stone photos, rendering and gallery for the ai-jewelry-design-workflow Claude Code plugin"
 license = "Apache-2.0"
