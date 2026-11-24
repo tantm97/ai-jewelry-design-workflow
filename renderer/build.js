@@ -28,6 +28,7 @@ export function buildModel(model, opts = {}) {
   const ctx = {
     stones: new Map(),
     material: createMaterials(opts.photos ?? {}, error),
+    photos: opts.photos ?? {},
     metal,
     error,
     sources: opts.sources ?? {},

@@ -407,7 +407,7 @@ function arrangeThreaded(layout, setting, parts, ctx, root) {
         add(chainThrough(stone, opts, ctx.material(p.material, ctx.metal)), lbl);
       } else {
         const color = r.str('color', 'black', ['red', 'black', 'brown', 'gold', 'green', 'white']);
-        const opts = { thickness: r.num('thickness', 1.5, 0.4, 5), wraps: r.int('wraps', 2, 0, 4) };
+        const opts = { thickness: r.num('thickness', 1.5, 0.4, 5), wraps: r.int('wraps', 2, 0, 4), turns: r.int('turns', 3, 1, 8) };
         add(cordLoop(stone, opts, ctx.material(`cord-${color}`)), lbl);
       }
     }
@@ -461,7 +461,7 @@ function arrangeThreaded(layout, setting, parts, ctx, root) {
     const color = br.str('color', 'red', ['red', 'black', 'brown', 'gold', 'green', 'white']);
     const width = br.num('width', 4, 1.5, 12);
     const th = br.num('thickness', 2, 0.8, 5);
-    band = braidedBand(bandPath(ends[0], ends[1], a + th / 2, b + th / 2), width, th, ctx.material(`cord-${color}`), new THREE.Vector3(1, 0, 0), br.int('strands', 4, 3, 6));
+    band = braidedBand(bandPath(ends[0], ends[1], a + th / 2, b + th / 2), width, th, ctx.material(`cord-${color}`), new THREE.Vector3(1, 0, 0));
   } else {
     const style = br.str('style', 'cable', ['cable', 'rope', 'box']);
     const link = br.num('link', 1.6, 0.6, 6);

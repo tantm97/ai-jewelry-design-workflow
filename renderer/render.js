@@ -52,8 +52,9 @@ async function main() {
   // Captures render at twice the output size; the browser scales the canvas down (supersampling).
   renderer.setPixelRatio(interactive ? devicePixelRatio : 2);
   renderer.setSize(W, H);
-  renderer.toneMapping = THREE.AgXToneMapping;
-  renderer.toneMappingExposure = 1.1;
+  // Neutral keeps saturated colours (red cord, yellow gold) that AgX washes out.
+  renderer.toneMapping = THREE.NeutralToneMapping;
+  renderer.toneMappingExposure = 1.0;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   document.body.prepend(renderer.domElement);

@@ -124,8 +124,9 @@ async function main() {
   const renderer = new THREE.WebGLRenderer({ antialias: false, preserveDrawingBuffer: true });
   renderer.setPixelRatio(1);
   renderer.setSize(size, size);
-  renderer.toneMapping = THREE.AgXToneMapping;
-  renderer.toneMappingExposure = 1.1;
+  // Neutral keeps saturated colours (red cord, yellow gold) that AgX washes out.
+  renderer.toneMapping = THREE.NeutralToneMapping;
+  renderer.toneMappingExposure = 1.0;
   document.body.prepend(renderer.domElement);
 
   const scene = new THREE.Scene();
@@ -163,9 +164,9 @@ async function main() {
   camera.updateProjectionMatrix();
 
   const key = new THREE.DirectionalLight(0xffffff, setup.keyLight);
-  key.position.copy(sphere.center).add(new THREE.Vector3(sphere.radius * 2, sphere.radius * 4, sphere.radius * 4));
+  key.position.copy(sphere.center).addScaledVector(setup.keyFrom, sphere.radius * 6);
   key.target.position.copy(sphere.center);
-  scene.add(key, key.target);
+  if (setup.keyLight > 0) scene.add(key, key.target);
 
   const photoTextures = new Set(Object.values(photos));
   const faces = forPathTracing(built.root, photoTextures);

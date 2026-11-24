@@ -33,7 +33,7 @@
         "type": "donut",
         "outer": 14,
         "inner": 3.5,
-        "thickness": 4.5,
+        "thickness": 3.5,
         "material": "jade-icy"
       },
       {

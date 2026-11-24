@@ -42,7 +42,7 @@ const OPAQUE = {
   amber: { color: 0xd88a1c, roughness: 0.1, transmission: 0.5, ior: 1.54, attenuation: 0xa05a00 },
 };
 
-const CORDS = { red: 0xb3121f, black: 0x161616, brown: 0x5a3820, gold: 0xc9a34a, green: 0x1f5a35, white: 0xeeeeea };
+const CORDS = { red: 0xb80d1c, black: 0x161616, brown: 0x5a3820, gold: 0xc9a34a, green: 0x1f5a35, white: 0xeeeeea };
 
 export function metalNames() {
   return Object.keys(METALS);
@@ -174,12 +174,16 @@ export function createMaterials(photos, error) {
     });
   }
 
-  function photo(id, fill) {
+  function photo(id, fill, lit = false) {
     if (!Object.hasOwn(photos, id)) {
       error(`photo source ${id} is not a stone source of this project`);
       return new THREE.MeshStandardMaterial({ color: 0x888888 });
     }
     const tex = photos[id];
+    if (lit) {
+      // Reconstructed parts of a photo stone (edge, bore): the photo's colours, lit as polished stone.
+      return new THREE.MeshPhysicalMaterial({ map: tex, roughness: 0.18, clearcoat: 0.6, clearcoatRoughness: 0.08, envMapIntensity: 0.7 });
+    }
     if (fill) {
       // On a solid that already has the stone's shape (a donut), nothing is cut away: where the
       // cut-out is transparent (its feathered rim, the hole's edge) the stone's own colour shows.
@@ -215,13 +219,17 @@ export function createMaterials(photos, error) {
       else if (Object.hasOwn(GEMS, s)) m = gem(s);
       else if (Object.hasOwn(OPAQUE, s)) m = opaque(s);
       else if (s.startsWith('cord-') && Object.hasOwn(CORDS, s.slice(5))) {
-        m = new THREE.MeshStandardMaterial({ color: CORDS[s.slice(5)], roughness: 0.85 });
+        // Satin cord: soft sheen along the fibres rather than a rubbery matte.
+        m = new THREE.MeshPhysicalMaterial({ color: CORDS[s.slice(5)], roughness: 0.5, sheen: 0.9, sheenRoughness: 0.35, sheenColor: new THREE.Color(CORDS[s.slice(5)]).lerp(new THREE.Color(0xffffff), 0.35) });
       }
     } else if (s && typeof s === 'object') {
-      if (typeof s.photo === 'string') m = photo(s.photo, typeof s.fill === 'string' && /^#[0-9a-fA-F]{6}$/.test(s.fill) ? s.fill : null);
+      if (typeof s.photo === 'string') m = photo(s.photo, typeof s.fill === 'string' && /^#[0-9a-fA-F]{6}$/.test(s.fill) ? s.fill : null, s.lit === true);
       else if (typeof s.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(s.color)) {
         const metallic = s.kind === 'metal';
-        if (s.kind === 'stone') {
+        if (s.kind === 'stone-rim') {
+          // A photo stone's edge coloured per vertex from the photo, lit as polished stone.
+          m = new THREE.MeshPhysicalMaterial({ vertexColors: true, roughness: 0.16, clearcoat: 0.6, clearcoatRoughness: 0.08, envMapIntensity: 0.6 });
+        } else if (s.kind === 'stone') {
           // The unseen sides of a photo stone: its average colour, a little darker than the lit face.
           // Satin rather than glossy: a mirror-like side would show studio reflections the unlit
           // photo face cannot have.

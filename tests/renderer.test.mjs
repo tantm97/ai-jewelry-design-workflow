@@ -145,3 +145,39 @@ test('a bracelet thread has a spacer bead touching the rim on each side', () => 
   for (const b of beads) assert.ok(Math.abs(b.distanceTo(stone) - (7 + 2)) < 0.5, `bead at ${b.distanceTo(stone)} mm from the centre`);
   assert.ok(built.wrist.a > built.wrist.b, 'the wrist is wider than it is deep');
 });
+
+test('a photo donut takes its edge colours from the photo rim at the same angle', () => {
+  const sources = { S1: { aspect: 1, length_mm: 20, width_mm: 20, hole_ratio: 0.3, colour: '#3a8f5a', uv_box: [0, 0, 1, 1] } };
+  const built = buildModel({ layout: 'pendant', parts: [{ id: 's', type: 'donut', thickness: 4, material: { photo: 'S1' } }] }, { photos: { S1: null }, sources });
+  assert.deepEqual(built.errors, []);
+  const [face, edge] = built.stones.get('s').object.children;
+  assert.ok(face.geometry.attributes.position.count > 0 && edge.geometry.attributes.position.count > 0);
+  const pos = edge.geometry.attributes.position, uv = edge.geometry.attributes.uv;
+  let checked = 0;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i), rho = Math.hypot(x, y);
+    if (rho < 9.7) continue; // outer edge only (R = 10)
+    const a = Math.atan2(y, x);
+    const u = (0.94 * 10 * Math.cos(a) + 10) / 20, v = (0.94 * 10 * Math.sin(a) + 10) / 20;
+    assert.ok(Math.abs(uv.getX(i) - u) < 1e-4 && Math.abs(uv.getY(i) - v) < 1e-4, `uv at angle ${a}`);
+    checked++;
+  }
+  assert.ok(checked > 100);
+  // The face keeps the plain planar mapping of the photo.
+  const fp = face.geometry.attributes.position, fu = face.geometry.attributes.uv;
+  for (let i = 0; i < fp.count; i += 37) assert.ok(Math.abs(fu.getX(i) - (fp.getX(i) + 10) / 20) < 1e-4);
+});
+
+test('a chain through a hole is one chain with evenly spaced links in the hole', () => {
+  const built = buildModel({ layout: 'necklace', parts: [{ id: 's', type: 'donut', outer: 25, inner: 7, thickness: 5 }, { type: 'chain-through', link: 1.2 }] });
+  const inHole = [];
+  built.root.traverse((o) => {
+    if (o.geometry?.type !== 'TorusGeometry') return;
+    const p = o.getWorldPosition(new THREE.Vector3());
+    if (Math.hypot(p.x, p.y) < 3.5 && p.z > -0.5 && p.z < 5.5) inHole.push(p);
+  });
+  assert.ok(inHole.length >= 2, `links in the hole: ${inHole.length}`);
+  for (let i = 0; i < inHole.length; i++) for (let j = i + 1; j < inHole.length; j++) {
+    assert.ok(inHole[i].distanceTo(inHole[j]) >= 0.6, `links ${i} and ${j} are ${inHole[i].distanceTo(inHole[j]).toFixed(2)} mm apart`);
+  }
+});

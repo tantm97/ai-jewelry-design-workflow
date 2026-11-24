@@ -130,12 +130,12 @@ it always passes through it and rests on the stone.
 | type | layouts | parameters |
 |---|---|---|
 | `chain-through` | pendant, necklace, charm | `style` cable\|rope\|box [cable] · `link` [1.2] · `side` front\|back (the strand that crosses the face) |
-| `cord-loop` | pendant, necklace, charm | lark's head through the hole. `color` [black] · `thickness` [1.5] · `wraps` (wrapped knots above, 0–4) [2] |
+| `cord-loop` | pendant, necklace, charm | lark's head through the hole. `color` [black] · `thickness` [1.5] · `wraps` (wrapped knots above, 0–4) [2] · `turns` per knot [3] |
 | `bracelet-thread` | bracelet | cord or wire round each side bar to a spacer bead. `material` `cord-<colour>` or a metal [cord-red] · `thickness` [0.8 cord, 0.6 wire] · `bead` {`size` [3.5], `material` [model metal]} |
-| `braided-band` | bracelet | flat macramé band from bead to bead round the wrist. `color` [red] · `width` [4] · `thickness` [2] · `strands` [4] · `inner` (wrist) [56] |
+| `braided-band` | bracelet | flat macramé band from bead to bead round the wrist. `color` [red] · `width` [4] · `thickness` [2] · `inner` (wrist) [56] |
 | `chain-band` | bracelet | fine chain from bead to bead. `style` · `link` [1.6] · `inner` [56] |
 
-A thread on a stone without a hole is a spec error. Bracelet stones should be small (10–16 mm).
+A thread on a stone without a hole is a spec error. Bracelet stones should be small (10–16 mm across, 3–4 mm thick); pendant donuts 18–30 mm, 4–6 mm thick.
 
 ## Construction check
 

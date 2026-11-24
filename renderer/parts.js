@@ -157,26 +157,74 @@ function splitByFacing(g) {
   return { front: part(keep.front), rest: part(keep.rest) };
 }
 
+/**
+ * Donut (peace buckle, bi) by revolving its bar section about Z: a rounded rectangle from the hole to
+ * the rim, the faces slightly domed. Returns the geometry; z runs from 0 (back) to `thickness`.
+ */
+function donutGeometry(outer, inner, thickness, round, segments = 160) {
+  const R = outer / 2, h = inner / 2, T = thickness, c = round;
+  const dome = T * 0.02;
+  const prof = [];
+  const arc = (cx, cz, a0, a1, n = 10) => {
+    for (let i = 0; i <= n; i++) {
+      const a = a0 + ((a1 - a0) * i) / n;
+      prof.push(new THREE.Vector2(cx + c * Math.cos(a), cz + c * Math.sin(a)));
+    }
+  };
+  const face = (z0, sign) => {
+    // Gently domed face between the two corners (highest mid-bar).
+    for (let i = 1; i < 12; i++) {
+      const u = i / 12;
+      const x = h + c + (R - h - 2 * c) * u;
+      prof.push(new THREE.Vector2(x, z0 + sign * dome * Math.sin(Math.PI * u)));
+    }
+  };
+  // Counter-clockwise in (radius, z) starting on the hole wall: hole wall up, front face out, rim
+  // down, back face in.
+  arc(h + c, T - c, Math.PI, Math.PI / 2);
+  face(T, 1);
+  arc(R - c, T - c, Math.PI / 2, 0);
+  arc(R - c, c, 0, -Math.PI / 2);
+  for (let i = 11; i >= 1; i--) {
+    const u = i / 12;
+    prof.push(new THREE.Vector2(h + c + (R - h - 2 * c) * u, -dome * Math.sin(Math.PI * u)));
+  }
+  arc(h + c, c, -Math.PI / 2, -Math.PI);
+  prof.push(prof[0].clone());
+  const g = new THREE.LatheGeometry(prof.reverse(), segments);
+  g.rotateX(Math.PI / 2); // lathe axis Y -> Z; profile height becomes z
+  return g.toNonIndexed();
+}
+
 builders.donut = (part, r, ctx) => {
   const photo = part.material && typeof part.material === 'object' ? part.material.photo : null;
   const src = photo && Object.hasOwn(ctx.sources, photo) ? ctx.sources[photo] : null;
   const outer = r.num('outer', src?.length_mm ?? 30, 2, 300);
   const inner = r.num('inner', src?.hole_ratio ? outer * src.hole_ratio : outer * 0.36, 0.5, outer * 0.9);
   const thickness = r.num('thickness', 6, 0.5, 60);
-  const round = Math.min(thickness * 0.4, (outer - inner) / 4);
+  const round = Math.min(thickness * 0.45, ((outer - inner) / 2) * 0.45);
   const pts = outline('round', outer, outer, 160);
-  const hole = outline('round', inner, inner, 96);
-  const g = new THREE.ExtrudeGeometry(shapeOf(offset(pts, -round), offset(hole, round)), { depth: Math.max(0.01, thickness - 2 * round), bevelEnabled: true, bevelThickness: round, bevelSize: round, bevelSegments: 10, curveSegments: 64 });
-  g.translate(0, 0, round);
-  planarUV(g, bounds2(pts), src?.uv_box);
-  // A photo donut shows the photo on its faces; the sides (never photographed) take the stone's
-  // average colour instead of stretched edge pixels.
+  const g = donutGeometry(outer, inner, thickness, round);
+  const box = bounds2(pts);
+  planarUV(g, box, src?.uv_box);
   const fill = src?.colour ?? '#5f8f6a';
   let m;
   if (src) {
+    // The face shows the photo as photographed (unlit). The rounded edge and the bore were never
+    // photographed: they take, at each angle, the photo's own colour just inside the rim or just
+    // outside the hole, and are lit like polished stone.
     const { front, rest } = splitByFacing(g);
     m = new THREE.Group();
-    m.add(mesh(front, ctx.material({ photo, fill })), mesh(rest, ctx.material({ color: fill, kind: 'stone' })));
+    const img = ctx.photos?.[photo]?.image;
+    const ringFrom = ringSampler(img, src.uv_box);
+    if (ringFrom) {
+      // Browser: per-angle colours averaged over a band of the photo (glare excluded) → smooth edge.
+      vertexRimColours(rest, outer / 2, inner / 2, ringFrom);
+      m.add(mesh(front, ctx.material({ photo, fill })), mesh(rest, ctx.material({ color: fill, kind: 'stone-rim' })));
+    } else {
+      rimUV(rest, outer / 2, inner / 2, box, src.uv_box);
+      m.add(mesh(front, ctx.material({ photo, fill })), mesh(rest, ctx.material({ photo, fill, lit: true })));
+    }
   } else {
     m = mesh(g, ctx.material(part.material, 'jade-apple-green'));
   }
@@ -185,6 +233,79 @@ builders.donut = (part, r, ctx) => {
     hole: { axis: 'z', radius: inner / 2, outer: outer / 2, depth: thickness, z0: 0, round },
   });
 };
+
+/**
+ * Samples a photo stone's colours on rings: returns (fromFrac, toFrac, angle) => THREE.Color (linear),
+ * averaging the band between the two radii (fractions of the stone's half-size) over a small angular
+ * window and dropping its brightest fifth (specular glare). Null without a decoded image (tests).
+ */
+function ringSampler(image, uvBox) {
+  if (!image || typeof document === 'undefined' || !image.width) return null;
+  const c = document.createElement('canvas');
+  c.width = image.width; c.height = image.height;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.drawImage(image, 0, 0);
+  const data = g.getImageData(0, 0, c.width, c.height).data;
+  const [l, t, r, b] = Array.isArray(uvBox) ? uvBox : [0, 0, 1, 1];
+  const cx = ((l + r) / 2) * c.width, cy = ((t + b) / 2) * c.height;
+  const hx = ((r - l) / 2) * c.width, hy = ((b - t) / 2) * c.height;
+  const cache = new Map();
+  return (f0, f1, angle) => {
+    const key = `${f0}:${f1}:${Math.round(angle * 60)}`;
+    if (cache.has(key)) return cache.get(key);
+    const px = [];
+    for (let k = 0; k < 9; k++) {
+      const a = angle + (k - 4) * 0.02;
+      for (let j = 0; j < 8; j++) {
+        const f = f0 + ((f1 - f0) * j) / 7;
+        const x = Math.round(cx + Math.cos(a) * f * hx), y = Math.round(cy - Math.sin(a) * f * hy);
+        if (x < 0 || y < 0 || x >= c.width || y >= c.height) continue;
+        const i = (y * c.width + x) * 4;
+        if (data[i + 3] < 200) continue;
+        px.push([data[i], data[i + 1], data[i + 2]]);
+      }
+    }
+    px.sort((p, q) => (p[0] + p[1] + p[2]) - (q[0] + q[1] + q[2]));
+    const keep = px.slice(0, Math.max(1, Math.floor(px.length * 0.8)));
+    const avg = keep.reduce((s2, p) => [s2[0] + p[0], s2[1] + p[1], s2[2] + p[2]], [0, 0, 0]).map((v) => v / keep.length / 255);
+    const col = new THREE.Color().setRGB(avg[0], avg[1], avg[2], THREE.SRGBColorSpace);
+    cache.set(key, col);
+    return col;
+  };
+}
+
+/** Vertex colours for a donut's edge (outer band of the photo) and bore (band round the hole). */
+function vertexRimColours(g, R, h, ringFrom) {
+  const pos = g.attributes.position;
+  // RGBA (itemSize 4): the path tracer's geometry merge mishandles 3-component colours (they come out
+  // black); raster rendering reads either.
+  const col = new Float32Array(pos.count * 4);
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i);
+    const rho = Math.hypot(x, y);
+    const a = Math.atan2(y, x);
+    const c = rho > (R + h) / 2 ? ringFrom(0.72, 0.92, a) : ringFrom(Math.min(0.95, (h / R) * 1.15), Math.min(0.98, (h / R) * 1.6), a);
+    col[i * 4] = c.r; col[i * 4 + 1] = c.g; col[i * 4 + 2] = c.b; col[i * 4 + 3] = 1;
+  }
+  g.setAttribute('color', new THREE.BufferAttribute(col, 4));
+}
+
+/** UVs for a donut's edge and bore: the photo at the same angle, 6 % inside the rim or 12 % outside the hole. */
+function rimUV(g, R, h, box, imageBox) {
+  const pos = g.attributes.position;
+  const tmp = new THREE.BufferGeometry();
+  const sampled = new Float32Array(pos.count * 3);
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i);
+    const rho = Math.hypot(x, y) || 1;
+    const target = rho > (R + h) / 2 ? R * 0.94 : Math.min(h * 1.12, (R + h) / 2);
+    sampled[i * 3] = (x / rho) * target;
+    sampled[i * 3 + 1] = (y / rho) * target;
+  }
+  tmp.setAttribute('position', new THREE.BufferAttribute(sampled, 3));
+  planarUV(tmp, box, imageBox);
+  g.setAttribute('uv', tmp.attributes.uv);
+}
 
 builders.bead = (part, r, ctx) => {
   const d = r.num('diameter', 10, 1, 60);

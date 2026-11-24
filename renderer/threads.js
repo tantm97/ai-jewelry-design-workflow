@@ -79,6 +79,7 @@ export function chainLinks(path, link, material, style = 'cable') {
     m.quaternion.setFromUnitVectors(new THREE.Vector3(1, 0, 0), curve.getTangentAt(tt));
     m.rotateX((style === 'rope' ? i * 0.7 : i % 2) * (Math.PI / 2));
     if (style === 'rope') m.scale.set(1, 0.7, 0.7);
+    else if (style === 'cable') m.scale.set(1, 1, 0.6); // flattened cable links, as drawn wire
     g.add(m);
   }
   return g;
@@ -127,8 +128,10 @@ export function chainThrough(stone, opts, material) {
     const up = upStrand(pts[pts.length - 1], Math.sign(n.x) || 1, spread, zc);
     return [...pts, ...up.slice(1)];
   };
-  g.add(chainLinks(strand(frontDeg, true), opts.link, material, opts.style));
-  g.add(chainLinks(strand(-frontDeg, false), opts.link, material, opts.style));
+  // One continuous chain: down the back strand, through the hole once, up the front strand.
+  const back = strand(-frontDeg, false).reverse();
+  const front = strand(frontDeg, true).slice(1);
+  g.add(chainLinks([...back, ...front], opts.link, material, opts.style));
   g.userData.noFrame = true;
   return g;
 }
@@ -146,32 +149,33 @@ export function cordLoop(stone, opts, material) {
   const spread = Math.max(20, hole.outer * 2);
   const parts = new THREE.Group();
   for (const s of [-1, 1]) parts.add(mesh(tube(barLoop(hole, 0, rc, s * t), rc, true), material));
-  // Tails: from the top of the rim straight up through the knots.
+  // Tails: from the top of the rim straight up through the knots, then together a little further
+  // before they part (a cord hangs as a pair, it does not splay).
   const top = hole.outer + rc;
-  const knotLen = rc * 9;
-  const gapLen = rc * 6;
-  const knotsEnd = top + gapLen + opts.wraps * (knotLen + gapLen);
+  const turns = opts.turns ?? 3;
+  const tube2 = rc * 0.92; // radius of a wrapping turn
+  const knotLen = turns * tube2 * 2;
+  const firstGap = rc * 1.2; // the first knot sits just above the stone
+  const gapLen = rc * 3;
+  const knotsEnd = top + firstGap + opts.wraps * knotLen + Math.max(0, opts.wraps - 1) * gapLen;
+  const together = knotsEnd + Math.max(6, hole.outer * 0.8);
   for (const s of [-1, 1]) {
     const start = new THREE.Vector3(s * t, top - rc * 0.5, zc);
-    const end = new THREE.Vector3(s * t, knotsEnd, zc);
+    const end = new THREE.Vector3(s * t, together, zc);
     parts.add(mesh(tube([start, end], rc), material));
-    // Beyond the knots the strands run out of the picture: not framed.
-    const away = mesh(tube(upStrand(end.clone().setY(end.y - rc), s, spread, zc), rc), material);
+    // Beyond, the strands part slowly and run out of the picture: not framed.
+    const away = mesh(tube(upStrand(end.clone().setY(end.y - rc), s, spread * 0.6, zc), rc), material);
     away.userData.noFrame = true;
     parts.add(away);
   }
   // Wrapped knots: tight coils around the pair of strands.
   for (let k = 0; k < opts.wraps; k++) {
-    const y0 = top + gapLen + k * (knotLen + gapLen);
-    const turns = 5;
+    const y0 = top + firstGap + k * (knotLen + gapLen);
     for (let i = 0; i < turns; i++) {
       // Inner edge of each turn presses 0.1 rc into the strands it binds.
-      const ring = mesh(new THREE.TorusGeometry(t + rc * 1.8, rc * 0.92, 10, 32), material);
+      const ring = mesh(new THREE.TorusGeometry(t + rc + tube2 - rc * 0.1, tube2, 12, 36), material);
       ring.rotation.x = Math.PI / 2;
-      // Barrel shape: middle turns slightly fuller.
-      const bulge = 1 + 0.12 * Math.sin((Math.PI * (i + 0.5)) / turns);
-      ring.scale.set(bulge, bulge, 1);
-      ring.position.set(0, y0 + rc + (i * (knotLen - 2 * rc)) / (turns - 1), zc);
+      ring.position.set(0, y0 + tube2 + i * tube2 * 2, zc);
       parts.add(ring);
     }
   }
@@ -214,17 +218,23 @@ export function braceletThread(stone, opts, threadMat, beadMat) {
       b.position.copy(beadC);
       g.add(b);
     }
-    ends.push(out);
+    // The band continues from the bead (it is knotted round the bead's far side), else from the thread end.
+    ends.push(opts.bead ? beadC : out);
   }
   return { group: g, ends };
 }
 
-/** Points along an ellipse arc in the YZ plane (x = 0), from angle a0 to a1 (0 = top, +Y). */
+/** Wrist section exponent: a superellipse slightly rounder than an ellipse (the scene's forearm uses it too). */
+export const WRIST_EXPONENT = 2.4;
+
+/** Points along the wrist section in the YZ plane (x = 0), from angle a0 to a1 (0 = top, +Y). */
 function ellipseArc(a, b, a0, a1, steps) {
   const pts = [];
+  const e = 2 / WRIST_EXPONENT;
   for (let i = 0; i <= steps; i++) {
     const t = a0 + ((a1 - a0) * i) / steps;
-    pts.push(new THREE.Vector3(0, b * Math.cos(t), a * Math.sin(t)));
+    const c = Math.cos(t), s = Math.sin(t);
+    pts.push(new THREE.Vector3(0, b * Math.sign(c) * Math.abs(c) ** e, a * Math.sign(s) * Math.abs(s) ** e));
   }
   return pts;
 }
@@ -246,29 +256,54 @@ export function bandPath(from, to, a, b) {
 }
 
 /**
- * Flat braided (macramé) band along a path: `strands` cords zig-zag across the width and over and
- * under each other. `lateral` is the across-band direction (the arm axis).
+ * Flat braided (macramé) band along a path: a rounded flat section whose outer face carries the
+ * chevron relief of square knots (period about 0.75 × width). `lateral` is the across-band direction
+ * (the arm axis); the outer face points away from that axis.
  */
-export function braidedBand(path, width, thickness, material, lateral = new THREE.Vector3(1, 0, 0), strands = 4) {
-  const g = new THREE.Group();
+export function braidedBand(path, width, thickness, material, lateral = new THREE.Vector3(1, 0, 0)) {
   const curve = new THREE.CatmullRomCurve3(path, false, 'centripetal');
   const len = curve.getLength();
-  const pitch = width * 0.9;
-  const steps = Math.min(1600, Math.max(40, Math.round((len / pitch) * 12)));
-  const rc = Math.min(thickness / 2, width / (strands * 1.6));
-  for (let k = 0; k < strands; k++) {
-    const pts = [];
-    for (let i = 0; i <= steps; i++) {
-      const u = i / steps;
-      const p = curve.getPointAt(u);
-      const tan = curve.getTangentAt(u);
-      const normal = new THREE.Vector3().crossVectors(tan, lateral).normalize();
-      const phase = (u * len) / pitch + k / strands;
-      const tri = 2 * Math.abs(2 * (phase - Math.floor(phase + 0.5))) - 1; // -1..1 triangle wave
-      const over = Math.sin(phase * Math.PI * 2) * (thickness / 2 - rc);
-      pts.push(p.clone().addScaledVector(lateral, (tri * (width / 2 - rc))).addScaledVector(normal, over));
+  const N = Math.min(2400, Math.max(60, Math.round(len / 0.2)));
+  const M = 24;
+  const a = width / 2, b = thickness / 2;
+  const period = width * 0.75;
+  const pos = new Float32Array((N + 1) * M * 3);
+  const p = new THREE.Vector3(), out = new THREE.Vector3(), lat = lateral.clone().normalize();
+  for (let i = 0; i <= N; i++) {
+    const u = i / N;
+    curve.getPointAt(u, p);
+    // Outward: away from the arm axis (the band goes round it).
+    out.set(0, p.y, p.z).normalize();
+    for (let j = 0; j < M; j++) {
+      const ang = (j / M) * Math.PI * 2;
+      const c = Math.cos(ang), sn = Math.sin(ang);
+      const x = a * Math.sign(c) * Math.abs(c) ** (1 / 3);
+      let y = b * Math.sign(sn) * Math.abs(sn) ** (1 / 3);
+      if (y > 0) {
+        // Square knots: rounded lumps alternating left and right (each half-knot), slanted toward the
+        // middle, with the core cords as a low ridge down the centre.
+        const along = (u * len) / period;
+        const side = x < 0 ? 0 : 0.5;
+        const slant = (Math.abs(x) / a) * 0.35;
+        const lump = (0.5 + 0.5 * Math.cos(2 * Math.PI * (along + side - slant))) ** 2;
+        const across = Math.sin(Math.PI * Math.min(1, Math.abs(x) / a));
+        const core = Math.exp(-((x / (a * 0.18)) ** 2)) * 0.35;
+        y += thickness * (0.3 * lump * across + core * 0.6);
+      }
+      const k = (i * M + j) * 3;
+      pos[k] = p.x + lat.x * x + out.x * y;
+      pos[k + 1] = p.y + lat.y * x + out.y * y;
+      pos[k + 2] = p.z + lat.z * x + out.z * y;
     }
-    g.add(mesh(tube(pts, rc, false, Math.min(1800, steps * 2)), material));
   }
-  return g;
+  const index = [];
+  for (let i = 0; i < N; i++) for (let j = 0; j < M; j++) {
+    const a0 = i * M + j, a1 = i * M + ((j + 1) % M), b0 = (i + 1) * M + j, b1 = (i + 1) * M + ((j + 1) % M);
+    index.push(a0, b0, a1, a1, b0, b1);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setIndex(index);
+  g.computeVertexNormals();
+  return mesh(g, material);
 }
