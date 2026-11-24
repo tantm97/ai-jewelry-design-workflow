@@ -1,0 +1,53 @@
+{
+  "name": "Peace Buckle on Red Cord",
+  "category": "pendant",
+  "style": "traditional Chinese",
+  "materials": [
+    "jadeite donut",
+    "red silk cord",
+    "18K gold cap"
+  ],
+  "stone_shapes": [
+    "donut"
+  ],
+  "rationale": "A classic ping an kou hung from a slim gold bail on a knotted red cord.",
+  "features": [
+    "donut",
+    "knotted cord"
+  ],
+  "complexity": "low",
+  "manufacturing": [
+    "Bail clamps the donut rim; no drilling."
+  ],
+  "limitations": [
+    "Cord knots are simplified."
+  ],
+  "preservation": "creative",
+  "parents": [],
+  "model": {
+    "layout": "pendant",
+    "metal": "gold-18k-yellow",
+    "parts": [
+      {
+        "id": "buckle",
+        "type": "donut",
+        "outer": 30,
+        "inner": 11,
+        "thickness": 6,
+        "material": "jade-icy"
+      },
+      {
+        "type": "bail",
+        "style": "tube",
+        "size": 5
+      },
+      {
+        "type": "cord",
+        "color": "red",
+        "thickness": 1.6,
+        "knots": 2
+      }
+    ]
+  },
+  "id": "peace-buckle-cord"
+}

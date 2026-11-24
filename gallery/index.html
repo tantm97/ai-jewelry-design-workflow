@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jewelry design gallery</title>
+<link rel="stylesheet" href="/gallery/gallery.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <p class="eyebrow" data-t="eyebrow">Design gallery</p>
+    <h1 id="title">…</h1>
+  </div>
+  <nav id="rounds" class="rounds" aria-label="Rounds"></nav>
+</header>
+
+<section id="sources" class="sources" hidden>
+  <h2 data-t="sources">Your stones and references</h2>
+  <div id="source-list" class="source-list"></div>
+</section>
+
+<section class="bar">
+  <p id="request" class="request"></p>
+  <div class="bar-actions">
+    <label class="filter"><span data-t="show">Show</span>
+      <select id="filter">
+        <option value="all" data-t="all">All</option>
+        <option value="selected" data-t="selected">Selected</option>
+        <option value="approved" data-t="approved">Approved</option>
+        <option value="rejected" data-t="rejected">Rejected</option>
+      </select>
+    </label>
+    <button id="compare" class="btn" disabled data-t="compare">Compare</button>
+  </div>
+</section>
+
+<main id="grid" class="grid" aria-live="polite"></main>
+
+<footer class="send">
+  <label class="note">
+    <span data-t="note">Note for the whole round</span>
+    <textarea id="note" rows="2" data-tp="notePlaceholder" placeholder="e.g. warmer gold, fewer petals, more traditional"></textarea>
+  </label>
+  <div class="send-side">
+    <p id="summary" class="summary"></p>
+    <button id="send" class="btn primary" data-t="send">Send to Claude</button>
+  </div>
+</footer>
+
+<dialog id="detail" class="sheet">
+  <div class="sheet-inner">
+    <div class="viewer">
+      <div id="views" class="views" role="tablist"></div>
+      <div id="stage" class="stage"></div>
+      <div id="stone-compare" class="stone-compare"></div>
+    </div>
+    <aside class="info">
+      <button class="close" data-close aria-label="Close">×</button>
+      <p class="eyebrow" id="d-id"></p>
+      <h2 id="d-name"></h2>
+      <p id="d-meta" class="meta"></p>
+      <div id="d-fields"></div>
+      <div class="decide" id="d-decide"></div>
+      <label class="comment"><span data-t="comment">Comment</span>
+        <textarea id="d-comment" rows="3"></textarea>
+      </label>
+    </aside>
+  </div>
+</dialog>
+
+<dialog id="comparer" class="sheet wide">
+  <div class="compare-head">
+    <h2 data-t="compare">Compare</h2>
+    <button class="close" data-close aria-label="Close">×</button>
+  </div>
+  <div id="compare-grid" class="compare-grid"></div>
+</dialog>
+
+<dialog id="lightbox" class="sheet">
+  <button class="close" data-close aria-label="Close">×</button>
+  <img id="lightbox-img" alt="">
+</dialog>
+
+<div id="toast" class="toast" role="status" hidden></div>
+<script type="module" src="/gallery/gallery.js"></script>
+</body>
+</html>

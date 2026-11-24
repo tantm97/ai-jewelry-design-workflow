@@ -1,0 +1,57 @@
+{
+  "name": "Wrapped Pebble Pendant",
+  "category": "pendant",
+  "style": "organic, handmade",
+  "materials": [
+    "silver 925",
+    "honey jadeite"
+  ],
+  "stone_shapes": [
+    "cushion cabochon"
+  ],
+  "rationale": "Silver wires wrap the stone like a river pebble net, on a black cord.",
+  "features": [
+    "wire wrap",
+    "cord"
+  ],
+  "complexity": "low",
+  "manufacturing": [
+    "No drilling or bezel: the wrap holds the stone."
+  ],
+  "limitations": [],
+  "preservation": "creative",
+  "parents": [],
+  "model": {
+    "layout": "pendant",
+    "metal": "silver-925",
+    "parts": [
+      {
+        "id": "stone",
+        "type": "cabochon",
+        "shape": "cushion",
+        "length": 24,
+        "width": 19,
+        "height": 8,
+        "material": "jade-honey"
+      },
+      {
+        "type": "wire-wrap",
+        "around": "stone",
+        "wires": 3,
+        "thickness": 0.8
+      },
+      {
+        "type": "bail",
+        "style": "loop",
+        "size": 5
+      },
+      {
+        "type": "cord",
+        "color": "black",
+        "thickness": 1.4,
+        "knots": 0
+      }
+    ]
+  },
+  "id": "wrapped-pendant"
+}

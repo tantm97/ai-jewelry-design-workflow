@@ -1,0 +1,154 @@
+// Page script: loads one concept, builds it, frames a view and renders. Query parameters:
+//   concept=<id>   fetch /api/concept/<id> from the jdw server
+//   spec=<url>     fetch a concept JSON directly (examples, tests)
+//   view=front|three-quarter|side|back|top   interactive=1   label=0
+import * as THREE from 'three';
+import { RoomEnvironment } from './vendor/RoomEnvironment.js';
+import { OrbitControls } from './vendor/OrbitControls.js';
+import { buildModel } from './build.js';
+import { viewFor } from './layouts.js';
+
+const q = new URLSearchParams(location.search);
+const view = q.get('view') ?? 'three-quarter';
+const interactive = q.get('interactive') === '1';
+const showLabel = q.get('label') !== '0';
+
+function showErrors(list) {
+  if (!list.length) return;
+  const el = document.getElementById('errors');
+  el.textContent = `Design spec problems (${list.length}):\n` + list.map((e) => `• ${e}`).join('\n');
+  el.style.display = 'block';
+}
+
+async function load() {
+  const id = q.get('concept');
+  const draft = q.get('draft');
+  const url = id ? `/api/concept/${encodeURIComponent(id)}` : draft ? `/api/draft/${encodeURIComponent(draft)}` : q.get('spec');
+  if (!url) throw new Error('no concept or spec given');
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`could not load ${url}: ${res.status}`);
+  const data = await res.json();
+  // The server sends { concept, sources }; a bare concept file is accepted too.
+  return data.concept ? data : { concept: data, sources: {} };
+}
+
+async function main() {
+  const { concept, sources } = await load();
+  const photos = {};
+  const loader = new THREE.TextureLoader();
+  await Promise.all(Object.entries(sources ?? {}).map(async ([sid, s]) => {
+    if (!s.cutout_url) return;
+    const tex = await loader.loadAsync(s.cutout_url);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 8;
+    photos[sid] = tex;
+  }));
+
+  const built = buildModel(concept.model, { photos, sources });
+  const W = innerWidth, H = innerHeight;
+  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+  renderer.setPixelRatio(interactive ? devicePixelRatio : 1);
+  renderer.setSize(W, H);
+  renderer.toneMapping = THREE.NeutralToneMapping;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  document.body.prepend(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+  scene.environmentIntensity = 0.9;
+  scene.add(built.root);
+
+  // Frame everything except chains, cords and hair sticks, which run out of the picture.
+  const box = new THREE.Box3();
+  built.root.updateMatrixWorld(true);
+  built.root.traverse((o) => {
+    if (!o.isMesh) return;
+    for (let p = o; p; p = p.parent) if (p.userData.noFrame) return;
+    box.expandByObject(o);
+  });
+  if (box.isEmpty()) box.set(new THREE.Vector3(-10, -10, -10), new THREE.Vector3(10, 10, 10));
+  const sphere = box.getBoundingSphere(new THREE.Sphere());
+  const v = viewFor(built.layout ?? concept.model?.layout, view);
+  const camera = new THREE.PerspectiveCamera(26, W / H, 0.1, 5000);
+  const fit = sphere.radius / Math.sin((camera.fov * Math.PI) / 360);
+  camera.up.copy(v.up);
+  camera.position.copy(sphere.center).addScaledVector(v.dir, fit * (showLabel ? 1.12 : 1.05));
+  camera.lookAt(sphere.center);
+
+  // Soft shadow catcher: behind a hanging piece, under a band.
+  const catcher = new THREE.Mesh(new THREE.PlaneGeometry(sphere.radius * 30, sphere.radius * 30), new THREE.ShadowMaterial({ opacity: 0.16 }));
+  catcher.receiveShadow = true;
+  if (v.kind === 'band') { catcher.rotation.x = -Math.PI / 2; catcher.position.y = box.min.y - 0.05; }
+  else catcher.position.z = box.min.z - 0.4;
+  scene.add(catcher);
+
+  const normal = v.kind === 'band' ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(0, 0, 1);
+  const key = new THREE.DirectionalLight(0xffffff, 2.2);
+  key.position.copy(sphere.center).addScaledVector(normal, sphere.radius * 4).add(new THREE.Vector3(sphere.radius * 1.6, sphere.radius * 2.2, sphere.radius * 1.2));
+  key.target.position.copy(sphere.center);
+  key.castShadow = true;
+  key.shadow.mapSize.set(2048, 2048);
+  key.shadow.radius = 5;
+  const sc = key.shadow.camera;
+  sc.left = sc.bottom = -sphere.radius * 2.5; sc.right = sc.top = sphere.radius * 2.5; sc.near = 0.1; sc.far = sphere.radius * 20;
+  scene.add(key, key.target);
+  const fill = new THREE.DirectionalLight(0xfff4e6, 0.6);
+  fill.position.copy(sphere.center).add(new THREE.Vector3(-sphere.radius * 3, sphere.radius, sphere.radius * 3));
+  scene.add(fill);
+
+  const errors = built.errors;
+  showErrors(errors);
+  if (showLabel) {
+    const photoIds = Object.keys(photos);
+    const note = photoIds.length ? `stone from photo ${photoIds.join(', ')} · lighting and unseen sides reconstructed` : 'conceptual visualisation';
+    document.getElementById('label').innerHTML = '';
+    const left = document.createElement('span');
+    const b = document.createElement('b');
+    b.textContent = concept.id ?? '';
+    left.append(b, ` ${concept.name ?? ''}`);
+    const right = document.createElement('span');
+    right.textContent = `${view} · ${note}`;
+    document.getElementById('label').append(left, right);
+  }
+
+  if (interactive) {
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.target.copy(sphere.center);
+    controls.enableDamping = true;
+    addEventListener('resize', () => {
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth, innerHeight);
+    });
+    renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera); });
+  } else {
+    renderer.render(scene, camera);
+  }
+  window.__jdw = { errors };
+  document.title = errors.length ? 'rendered-with-errors' : 'rendered';
+  await report(errors);
+}
+
+/** When jdw renders (report=1), tell it which spec problems the page found. */
+async function report(errors) {
+  if (q.get('report') !== '1') return;
+  try {
+    await fetch('/api/render-report', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ concept: q.get('concept') ?? `draft-${q.get('draft')}`, view, errors }),
+    });
+  } catch {
+    // jdw then says the report is missing; the error banner is still on the image.
+  }
+}
+
+main().catch(async (e) => {
+  const errors = [String(e.message ?? e)];
+  showErrors(errors);
+  window.__jdw = { errors };
+  document.title = 'failed';
+  await report(errors);
+});

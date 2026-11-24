@@ -1,0 +1,89 @@
+{
+  "name": "Ruyi Cloud Brooch",
+  "category": "brooch",
+  "style": "Chinese heritage, filigree",
+  "materials": [
+    "18K yellow gold",
+    "white nephrite plaque"
+  ],
+  "stone_shapes": [
+    "rectangular plaque"
+  ],
+  "rationale": "A nephrite plaque in an open frame with ruyi clouds and granulation.",
+  "features": [
+    "open frame",
+    "ruyi clouds",
+    "granulation",
+    "spiral scrolls"
+  ],
+  "complexity": "high",
+  "manufacturing": [
+    "Frame joined to the back plate at four points."
+  ],
+  "limitations": [
+    "Cloud motif is stylised."
+  ],
+  "preservation": "creative",
+  "parents": [],
+  "model": {
+    "layout": "brooch",
+    "metal": "gold-18k-yellow",
+    "parts": [
+      {
+        "id": "plaque",
+        "type": "plaque",
+        "shape": "rectangle",
+        "length": 26,
+        "width": 36,
+        "thickness": 4,
+        "material": "nephrite-white"
+      },
+      {
+        "type": "back-plate",
+        "around": "plaque"
+      },
+      {
+        "type": "frame",
+        "around": "plaque",
+        "offset": 2,
+        "width": 1.2,
+        "thickness": 1.2
+      },
+      {
+        "type": "cloud",
+        "around": "plaque",
+        "angle": 90,
+        "offset": 3.5,
+        "size": 9
+      },
+      {
+        "type": "cloud",
+        "around": "plaque",
+        "angle": 270,
+        "offset": 3.5,
+        "size": 9
+      },
+      {
+        "type": "granules",
+        "around": "plaque",
+        "offset": 4.2,
+        "size": 0.9
+      },
+      {
+        "type": "scroll",
+        "around": "plaque",
+        "angle": 0,
+        "offset": 3.2,
+        "size": 5
+      },
+      {
+        "type": "scroll",
+        "around": "plaque",
+        "angle": 180,
+        "offset": 3.2,
+        "size": 5
+      }
+    ]
+  },
+  "id": "cloud-brooch"
+}

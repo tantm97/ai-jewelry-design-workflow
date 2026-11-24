@@ -1,0 +1,4 @@
+native/target/
+node_modules/
+jewelry-projects/
+.DS_Store

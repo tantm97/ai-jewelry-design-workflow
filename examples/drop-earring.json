@@ -1,0 +1,50 @@
+{
+  "name": "Dew Drop Earring",
+  "category": "earring",
+  "style": "minimal",
+  "materials": [
+    "18K rose gold",
+    "lavender jadeite bead",
+    "diamond"
+  ],
+  "stone_shapes": [
+    "bead",
+    "round brilliant"
+  ],
+  "rationale": "A lavender bead hangs below a single diamond accent on a French hook.",
+  "features": [
+    "bead drop",
+    "diamond accent"
+  ],
+  "complexity": "low",
+  "manufacturing": [
+    "Bead on a peg with a cap."
+  ],
+  "limitations": [],
+  "preservation": "creative",
+  "parents": [],
+  "model": {
+    "layout": "earring",
+    "metal": "gold-18k-rose",
+    "parts": [
+      {
+        "id": "bead",
+        "type": "bead",
+        "diameter": 10,
+        "material": "jade-lavender"
+      },
+      {
+        "type": "accent",
+        "around": "bead",
+        "angle": 0,
+        "size": 2.2,
+        "offset": 0.8
+      },
+      {
+        "type": "earring-hook",
+        "size": 14
+      }
+    ]
+  },
+  "id": "drop-earring"
+}

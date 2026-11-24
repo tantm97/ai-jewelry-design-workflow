@@ -1,0 +1,9 @@
+{
+  "name": "ai-jewelry-design-workflow-dev",
+  "private": true,
+  "type": "module",
+  "description": "Development scripts only: the plugin needs no Node.js at run time.",
+  "scripts": {
+    "test": "node --import ./tests/register-three.mjs --test tests/*.test.mjs"
+  }
+}

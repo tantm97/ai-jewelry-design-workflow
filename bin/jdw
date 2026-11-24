@@ -1,0 +1,77 @@
+#!/bin/sh
+# jdw launcher. Claude Code puts the plugin's bin/ on PATH; the prompt hook calls it too.
+# Runs, in order: $JDW_BIN; a development build in native/target; the installed binary for this
+# plugin version (<jdw home>/bin/<version>/jdw, jdw home = $JDW_HOME or ~/.config/jdw); otherwise
+# downloads that binary from the GitHub release, checks it against SHA256SUMS, installs it and
+# runs it. A hook never downloads: without a binary it exits 0 so the user's prompt goes through.
+set -u
+REPO="tantm97/ai-jewelry-design-workflow"
+SELF=$0
+while [ -L "$SELF" ]; do
+  LINK=$(readlink "$SELF")
+  case "$LINK" in /*) SELF=$LINK ;; *) SELF=$(dirname -- "$SELF")/$LINK ;; esac
+done
+ROOT=$(CDPATH= cd -- "$(dirname -- "$SELF")/.." && pwd)
+export JDW_PLUGIN_DIR="$ROOT"
+
+if [ -n "${JDW_BIN:-}" ] && [ -x "$JDW_BIN" ]; then exec "$JDW_BIN" "$@"; fi
+for B in "$ROOT/native/target/release/jdw" "$ROOT/native/target/debug/jdw" \
+         "$ROOT/native/target/release/jdw.exe" "$ROOT/native/target/debug/jdw.exe"; do
+  if [ -f "$B" ] && [ -x "$B" ]; then exec "$B" "$@"; fi
+done
+
+VER=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/.claude-plugin/plugin.json" | head -n 1)
+HOME_DIR=${JDW_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/jdw}
+case "$(uname -s)" in
+  Darwin) OS=darwin; EXT="" ;;
+  Linux) OS=linux; EXT="" ;;
+  MINGW*|MSYS*|CYGWIN*) OS=win32; EXT=".exe" ;;
+  *) OS=unknown; EXT="" ;;
+esac
+case "$(uname -m)" in
+  arm64|aarch64) ARCH=arm64 ;;
+  x86_64|amd64) ARCH=x64 ;;
+  *) ARCH=unknown ;;
+esac
+DEST="$HOME_DIR/bin/$VER/jdw$EXT"
+if [ -f "$DEST" ] && [ -x "$DEST" ]; then exec "$DEST" "$@"; fi
+
+if [ "${1:-}" = hook ]; then
+  echo "jdw: hook skipped (the jdw binary is not installed yet; it installs on the first jdw command)" >&2
+  exit 0
+fi
+
+PLAT="$OS-$ARCH"
+case "$PLAT" in
+  darwin-arm64|darwin-x64|linux-x64|win32-x64) ;;
+  *) echo "jdw: no prebuilt binary for $PLAT. Build it: (cd \"$ROOT/native\" && cargo build --release)" >&2; exit 127 ;;
+esac
+NAME="jdw-$VER-$PLAT$EXT"
+URL="https://github.com/$REPO/releases/download/v$VER"
+TMP="$HOME_DIR/bin/.download-$$"
+mkdir -p "$TMP" || exit 1
+fetch() {
+  if command -v curl >/dev/null 2>&1; then curl -fsSL --retry 2 -o "$2" "$1"
+  elif command -v wget >/dev/null 2>&1; then wget -q -O "$2" "$1"
+  else echo "jdw: need curl or wget to download the binary" >&2; return 1; fi
+}
+sha() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
+echo "jdw: installing $NAME (one time) from $URL" >&2
+if ! fetch "$URL/$NAME" "$TMP/$NAME" || ! fetch "$URL/SHA256SUMS" "$TMP/SHA256SUMS"; then
+  rm -rf "$TMP"
+  echo "jdw: download failed. Check the network, or build from source: (cd \"$ROOT/native\" && cargo build --release)" >&2
+  exit 1
+fi
+WANT=$(grep " $NAME\$" "$TMP/SHA256SUMS" | cut -d' ' -f1)
+GOT=$(sha "$TMP/$NAME")
+if [ -z "$WANT" ] || [ "$WANT" != "$GOT" ]; then
+  rm -rf "$TMP"
+  echo "jdw: checksum mismatch for $NAME; nothing was installed" >&2
+  exit 1
+fi
+mkdir -p "$(dirname "$DEST")" && chmod +x "$TMP/$NAME" && mv "$TMP/$NAME" "$DEST"
+rm -rf "$TMP"
+exec "$DEST" "$@"

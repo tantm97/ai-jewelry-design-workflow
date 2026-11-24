@@ -1,0 +1,36 @@
+{
+  "name": "Icy Bangle",
+  "category": "bangle",
+  "style": "pure, timeless",
+  "materials": [
+    "icy jadeite"
+  ],
+  "stone_shapes": [
+    "bangle"
+  ],
+  "rationale": "A single icy jadeite bangle with a comfort profile.",
+  "features": [
+    "round inner",
+    "comfort profile"
+  ],
+  "complexity": "low",
+  "manufacturing": [
+    "Carved from one block; inner diameter is the fitting size."
+  ],
+  "limitations": [],
+  "preservation": "creative",
+  "parents": [],
+  "model": {
+    "layout": "bangle",
+    "parts": [
+      {
+        "type": "bangle-band",
+        "inner": 56,
+        "width": 12,
+        "thickness": 8,
+        "material": "jade-icy"
+      }
+    ]
+  },
+  "id": "icy-bangle"
+}

@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>loading</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: radial-gradient(120% 90% at 50% 35%, #fbfaf7 0%, #ece8e1 70%, #e2ddd4 100%); font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  canvas { display: block; }
+  #label { position: fixed; left: 0; right: 0; bottom: 0; padding: 10px 16px; font-size: 13px; color: #5d574e; display: flex; justify-content: space-between; gap: 12px; }
+  #label b { color: #2b2721; font-weight: 600; }
+  #errors { position: fixed; top: 0; left: 0; right: 0; background: #9b1c1c; color: #fff; font: 13px/1.45 ui-monospace, Menlo, Consolas, monospace; padding: 10px 14px; white-space: pre-wrap; display: none; }
+</style>
+<script type="importmap">{ "imports": { "three": "./vendor/three.module.js" } }</script>
+</head>
+<body>
+<div id="errors"></div>
+<div id="label"></div>
+<script type="module" src="./render.js"></script>
+</body>
+</html>

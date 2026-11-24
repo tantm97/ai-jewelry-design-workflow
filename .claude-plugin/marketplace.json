@@ -1,0 +1,15 @@
+{
+  "name": "ai-jewelry-design-workflow",
+  "owner": { "name": "tantm97", "url": "https://github.com/tantm97" },
+  "metadata": { "description": "Claude-powered jewelry design workflow (jadeite, jade and gemstones)." },
+  "plugins": [
+    {
+      "name": "jewelry-design",
+      "source": "./",
+      "description": "Jewelry design studio in Claude Code: concepts, local 3D renders of your own stone, gallery review, refinement, export.",
+      "version": "0.1.0",
+      "category": "design",
+      "license": "Apache-2.0"
+    }
+  ]
+}

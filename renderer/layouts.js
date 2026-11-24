@@ -1,0 +1,315 @@
+// Layouts place the setting (stones, settings, ornaments) and build the findings: bail, chain,
+// cord, ring shank, bangle, bracelet, earring hook, stud post, brooch pin, hair stick.
+import * as THREE from 'three';
+import { tube, bandGeometry } from './geometry.js';
+import { reader } from './parts.js';
+
+const DEFAULT_FINDINGS = {
+  pendant: ['bail'],
+  necklace: ['bail', 'chain'],
+  charm: ['jump-ring'],
+  ring: ['ring-shank'],
+  earring: ['earring-hook'],
+  bracelet: ['bracelet-chain'],
+  bangle: ['bangle-band'],
+  brooch: ['brooch-pin'],
+  'hair-pin': ['hair-stick'],
+};
+
+// Where the camera looks from for each view; "band" layouts wear the stone on top (+Y).
+const VIEWS = {
+  hanging: {
+    front: { dir: [0, 0, 1], up: [0, 1, 0] },
+    'three-quarter': { dir: [0.5, 0.28, 0.85], up: [0, 1, 0] },
+    side: { dir: [1, 0.05, 0], up: [0, 1, 0] },
+    back: { dir: [0, 0, -1], up: [0, 1, 0] },
+    top: { dir: [0, 1, 0.2], up: [0, 0, -1] },
+  },
+  band: {
+    front: { dir: [0, 1, 0.12], up: [1, 0, 0] },
+    'three-quarter': { dir: [0.85, 0.6, 0.75], up: [0, 1, 0] },
+    side: { dir: [1, 0.08, 0.02], up: [0, 1, 0] },
+    back: { dir: [0, -1, 0.15], up: [1, 0, 0] },
+    top: { dir: [0, 1, 0.12], up: [1, 0, 0] },
+  },
+};
+
+export function viewFor(layout, view) {
+  const kind = ['ring', 'bangle', 'bracelet'].includes(layout) ? 'band' : 'hanging';
+  const v = VIEWS[kind][view] ?? VIEWS[kind]['three-quarter'];
+  return { kind, dir: new THREE.Vector3(...v.dir).normalize(), up: new THREE.Vector3(...v.up) };
+}
+
+function mesh(geometry, material) {
+  const m = new THREE.Mesh(geometry, material);
+  m.castShadow = true;
+  m.receiveShadow = true;
+  return m;
+}
+
+/** Catenary-like path from the bail top out of the frame, on one side. */
+function strandPath(top, spread, side) {
+  const pts = [];
+  for (let i = 0; i <= 24; i++) {
+    const u = i / 24;
+    pts.push(new THREE.Vector3(side * (spread * 0.12 + u * u * spread), top.y + u * spread * 1.4, top.z - u * 2));
+  }
+  return pts;
+}
+
+function links(path, link, material, style) {
+  const g = new THREE.Group();
+  const curve = new THREE.CatmullRomCurve3(path);
+  const len = curve.getLength();
+  const count = Math.min(220, Math.floor(len / (link * 0.8)));
+  const thick = Math.max(0.15, link * (style === 'box' ? 0.14 : 0.12));
+  const geo = style === 'box' ? new THREE.BoxGeometry(link * 0.9, link * 0.9, link * 0.9) : new THREE.TorusGeometry(link * 0.45, thick, 8, 18);
+  for (let i = 0; i < count; i++) {
+    const t = i / count;
+    const p = curve.getPointAt(t);
+    const tan = curve.getTangentAt(t);
+    const m = mesh(geo, material);
+    m.position.copy(p);
+    m.quaternion.setFromUnitVectors(new THREE.Vector3(1, 0, 0), tan);
+    m.rotateX((style === 'rope' ? i * 0.7 : i % 2) * (Math.PI / 2));
+    if (style === 'rope') m.scale.set(1, 0.7, 0.7);
+    g.add(m);
+  }
+  return g;
+}
+
+const findings = {};
+
+findings.bail = (r, ctx, box, out) => {
+  const style = r.str('style', 'loop', ['loop', 'tube', 'v']);
+  const size = r.num('size', Math.max(3, (box.max.x - box.min.x) * 0.18), 1, 30);
+  const mat = ctx.material(r.part.material, ctx.metal);
+  const t = Math.max(0.5, size * 0.16);
+  const zc = (box.max.z + box.min.z) / 2;
+  const topY = box.max.y;
+  const g = new THREE.Group();
+  if (style === 'tube') {
+    const tb = mesh(new THREE.CylinderGeometry(size * 0.38, size * 0.38, size * 1.1, 32, 1, true), mat);
+    tb.rotation.z = Math.PI / 2;
+    tb.position.set(0, topY + size * 0.45, zc);
+    tb.material.side = THREE.DoubleSide;
+    g.add(tb);
+    g.add(mesh(new THREE.BoxGeometry(size * 0.5, size * 0.5, t), mat).translateY(topY + 0.1).translateZ(zc));
+    out.hang = new THREE.Vector3(0, topY + size * 0.85, zc);
+  } else if (style === 'v') {
+    const pts = [new THREE.Vector3(-size * 0.35, topY - size * 0.1, zc), new THREE.Vector3(0, topY + size * 0.9, zc + size * 0.15), new THREE.Vector3(size * 0.35, topY - size * 0.1, zc)];
+    g.add(mesh(tube(pts, t * 0.6), mat));
+    out.hang = new THREE.Vector3(0, topY + size * 0.9, zc);
+  } else {
+    const ring = mesh(new THREE.TorusGeometry(size / 2, t / 2, 16, 48), mat);
+    ring.rotation.y = Math.PI / 2;
+    ring.position.set(0, topY + size / 2 + t * 0.3, zc);
+    g.add(ring);
+    const neck = mesh(new THREE.CylinderGeometry(t * 0.55, t * 0.7, t * 1.6, 16), mat);
+    neck.position.set(0, topY + t * 0.2, zc);
+    g.add(neck);
+    out.hang = new THREE.Vector3(0, topY + size + t * 0.3, zc);
+  }
+  return g;
+};
+
+findings['jump-ring'] = (r, ctx, box, out) => {
+  const size = r.num('size', 4, 1, 20);
+  const t = r.num('thickness', 0.7, 0.2, 3);
+  const zc = (box.max.z + box.min.z) / 2;
+  const ring = mesh(new THREE.TorusGeometry(size / 2, t / 2, 12, 40), ctx.material(r.part.material, ctx.metal));
+  ring.position.set(0, box.max.y + size / 2 - t, zc);
+  out.hang = new THREE.Vector3(0, box.max.y + size - t, zc);
+  return ring;
+};
+
+findings.chain = (r, ctx, box, out) => {
+  const style = r.str('style', 'cable', ['cable', 'rope', 'box']);
+  const link = r.num('link', 1.8, 0.5, 12);
+  const top = out.hang ?? new THREE.Vector3(0, box.max.y, 0);
+  const spread = Math.max(20, box.max.x - box.min.x);
+  const g = new THREE.Group();
+  [-1, 1].forEach((side) => g.add(links(strandPath(top, spread, side), link, ctx.material(r.part.material, ctx.metal), style)));
+  g.userData.noFrame = true;
+  return g;
+};
+
+findings.cord = (r, ctx, box, out) => {
+  const thickness = r.num('thickness', 1.5, 0.3, 8);
+  const color = r.str('color', 'red', ['red', 'black', 'brown', 'gold', 'green', 'white']);
+  const knots = r.int('knots', 2, 0, 8);
+  const top = out.hang ?? new THREE.Vector3(0, box.max.y, 0);
+  const spread = Math.max(20, box.max.x - box.min.x);
+  const mat = ctx.material(`cord-${color}`);
+  const g = new THREE.Group();
+  [-1, 1].forEach((side) => {
+    const path = strandPath(top, spread, side);
+    g.add(mesh(tube(path, thickness / 2), mat));
+    const curve = new THREE.CatmullRomCurve3(path);
+    for (let k = 1; k <= knots; k++) {
+      const knot = mesh(new THREE.SphereGeometry(thickness * 1.1, 16, 12), mat);
+      knot.position.copy(curve.getPointAt(Math.min(0.9, 0.1 + k * 0.12)));
+      g.add(knot);
+    }
+  });
+  g.userData.noFrame = true;
+  return g;
+};
+
+function band(r, ctx, defaults) {
+  const inner = r.num('inner', defaults.inner, 8, 90);
+  const width = r.num('width', defaults.width, 0.8, 40);
+  const thickness = r.num('thickness', defaults.thickness, 0.6, 20);
+  const profile = r.str('profile', 'comfort', ['comfort', 'flat', 'knife']);
+  const taper = r.num('taper', 1, 0.5, 3);
+  const split = r.bool('split', false);
+  const mat = ctx.material(r.part.material, ctx.metal);
+  const top = (a) => Math.max(0, Math.cos(a)) ** 2;
+  const g = new THREE.Group();
+  if (split) {
+    [-1, 1].forEach((side) => g.add(mesh(bandGeometry(inner, (a) => ({ width: width * 0.5, thickness, shift: side * width * (0.27 + 0.6 * top(a)) }), profile), mat)));
+  } else {
+    g.add(mesh(bandGeometry(inner, (a) => ({ width: width * (1 + (taper - 1) * top(a)), thickness }), profile), mat));
+  }
+  return { group: g, outer: inner / 2 + thickness };
+}
+
+findings['ring-shank'] = (r, ctx, box, out) => {
+  const b = band(r, ctx, { inner: 17, width: 2.2, thickness: 1.7 });
+  out.bandTop = b.outer;
+  return b.group;
+};
+
+findings['bangle-band'] = (r, ctx, box, out) => {
+  const b = band(r, ctx, { inner: 58, width: 10, thickness: 7 });
+  out.bandTop = b.outer;
+  return b.group;
+};
+
+findings['bracelet-chain'] = (r, ctx, box, out) => {
+  const inner = r.num('inner', 56, 30, 90);
+  const link = r.num('link', 2.5, 0.8, 12);
+  const pts = [];
+  for (let i = 0; i < 64; i++) {
+    const a = (i / 64) * Math.PI * 2;
+    pts.push(new THREE.Vector3(0, Math.cos(a) * inner / 2, Math.sin(a) * inner / 2));
+  }
+  pts.push(pts[0].clone());
+  out.bandTop = inner / 2 + link * 0.5;
+  return links(pts, link, ctx.material(r.part.material, ctx.metal), 'cable');
+};
+
+findings['earring-hook'] = (r, ctx, box, out) => {
+  const size = r.num('size', 14, 5, 40);
+  const zc = (box.max.z + box.min.z) / 2;
+  const y = box.max.y;
+  // A small ring joins the hook to the top of the piece.
+  const join = 1.4;
+  const pts = [
+    new THREE.Vector3(0, y + join * 2 - 0.3, zc),
+    new THREE.Vector3(0, y + size * 0.35, zc),
+    new THREE.Vector3(0, y + size * 0.8, zc - size * 0.12),
+    new THREE.Vector3(0, y + size * 0.85, zc - size * 0.45),
+    new THREE.Vector3(0, y + size * 0.55, zc - size * 0.7),
+    new THREE.Vector3(0, y + size * 0.2, zc - size * 0.75),
+  ];
+  const mat = ctx.material(r.part.material, ctx.metal);
+  const g = new THREE.Group();
+  g.add(mesh(tube(pts, 0.4), mat));
+  const ring = mesh(new THREE.TorusGeometry(join, 0.35, 10, 28), mat);
+  ring.rotation.y = Math.PI / 2;
+  ring.position.set(0, y + join - 0.35, zc);
+  g.add(ring);
+  const ball = mesh(new THREE.SphereGeometry(0.9, 16, 12), mat);
+  ball.position.copy(pts[1]);
+  g.add(ball);
+  return g;
+};
+
+findings['stud-post'] = (r, ctx, box) => {
+  const length = r.num('length', 10, 4, 20);
+  const post = mesh(new THREE.CylinderGeometry(0.4, 0.4, length, 12), ctx.material(r.part.material, ctx.metal));
+  post.rotation.x = Math.PI / 2;
+  post.position.set((box.max.x + box.min.x) / 2, (box.max.y + box.min.y) / 2, box.min.z - length / 2);
+  return post;
+};
+
+findings['brooch-pin'] = (r, ctx, box) => {
+  const length = r.num('length', Math.max(15, (box.max.x - box.min.x) * 0.7), 10, 120);
+  const mat = ctx.material(r.part.material, ctx.metal);
+  const z = box.min.z - 1.2;
+  const y = (box.max.y + box.min.y) / 2 + (box.max.y - box.min.y) * 0.15;
+  const g = new THREE.Group();
+  const pin = mesh(new THREE.CylinderGeometry(0.45, 0.2, length, 12), mat);
+  pin.rotation.z = Math.PI / 2;
+  pin.position.set(0, y, z);
+  g.add(pin);
+  const coil = mesh(new THREE.TorusGeometry(1.4, 0.4, 10, 24), mat);
+  coil.rotation.y = Math.PI / 2;
+  coil.position.set(-length / 2, y, z);
+  g.add(coil);
+  const catchBox = mesh(new THREE.BoxGeometry(3, 2.4, 2), mat);
+  catchBox.position.set(length / 2, y, z + 0.4);
+  g.add(catchBox);
+  return g;
+};
+
+findings['hair-stick'] = (r, ctx, box) => {
+  const length = r.num('length', 110, 30, 220);
+  const stick = mesh(new THREE.CylinderGeometry(1.4, 0.5, length, 20), ctx.material(r.part.material, ctx.metal));
+  // The stick runs down behind the piece from its centre.
+  const cy = (box.max.y + box.min.y) / 2;
+  stick.position.set(0, cy - length / 2, box.min.z - 1.5);
+  stick.userData.noFrame = true;
+  return stick;
+};
+
+/**
+ * Arrange the setting and add findings. Returns the root group and the view kind.
+ * `findingParts` are the spec's finding entries; defaults for the layout fill the rest.
+ */
+export function arrange(layout, setting, findingParts, ctx) {
+  const root = new THREE.Group();
+  const isBand = ['ring', 'bangle', 'bracelet'].includes(layout);
+  const wanted = new Map();
+  (DEFAULT_FINDINGS[layout] ?? []).forEach((type) => wanted.set(type, { type }));
+  findingParts.forEach((p) => wanted.set(p.type, p));
+  // Bail and jump ring first: chains and cords hang from them.
+  const order = [...wanted.values()].sort((a, b) => ['bail', 'jump-ring'].includes(b.type) - ['bail', 'jump-ring'].includes(a.type));
+
+  const pivot = new THREE.Group();
+  pivot.add(setting);
+  root.add(pivot);
+  const out = {};
+
+  if (isBand) {
+    const bandPart = order.find((p) => ['ring-shank', 'bangle-band', 'bracelet-chain'].includes(p.type));
+    const others = order.filter((p) => p !== bandPart);
+    if (bandPart) {
+      const r = reader(bandPart, `finding ${bandPart.type}`, ctx.error);
+      r.part = bandPart;
+      root.add(findings[bandPart.type](r, ctx, new THREE.Box3(), out));
+    }
+    // Stone faces +Y on top of the band, its length along the finger (X) unless east-west.
+    const box = new THREE.Box3().setFromObject(setting);
+    const eastWest = ctx.orientation === 'east-west';
+    // Order YXZ applies X first (face +Z turns to +Y), then Y (length turns along X).
+    pivot.rotation.set(-Math.PI / 2, eastWest ? 0 : Math.PI / 2, 0, 'YXZ');
+    pivot.position.y = (out.bandTop ?? 0) - 0.35 - (setting.children.length && !box.isEmpty() ? box.min.z : 0);
+    others.forEach((p) => ctx.error(`finding ${p.type}: not used with layout ${layout}`));
+    return { root, view: 'band' };
+  }
+
+  const box = new THREE.Box3().setFromObject(setting);
+  if (box.isEmpty()) box.set(new THREE.Vector3(-5, -5, -1), new THREE.Vector3(5, 5, 1));
+  for (const p of order) {
+    if (!Object.hasOwn(findings, p.type) || ['ring-shank', 'bangle-band', 'bracelet-chain'].includes(p.type)) {
+      ctx.error(`finding ${p.type}: not used with layout ${layout}`);
+      continue;
+    }
+    const r = reader(p, `finding ${p.type}`, ctx.error);
+    r.part = p;
+    root.add(findings[p.type](r, ctx, box, out));
+  }
+  return { root, view: 'hanging' };
+}

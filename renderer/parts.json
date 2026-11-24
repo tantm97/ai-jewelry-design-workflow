@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "layouts": ["pendant", "necklace", "charm", "ring", "earring", "bracelet", "bangle", "brooch", "hair-pin"],
+  "views": ["front", "three-quarter", "side", "back", "top"],
+  "parts": {
+    "cabochon": { "group": "stone", "summary": "Domed stone with a flat back. shape: oval|round|pear|marquise|cushion|rectangle|photo; length, width, height (mm)." },
+    "donut": { "group": "stone", "summary": "Disc with a centre hole (peace buckle, bi). outer, inner, thickness (mm)." },
+    "plaque": { "group": "stone", "summary": "Flat tablet with rounded edges (pai, carved plaque). shape as cabochon; length, width, thickness, corner." },
+    "bead": { "group": "stone", "summary": "Round bead. diameter (mm)." },
+    "faceted": { "group": "stone", "summary": "Faceted gem. cut: round|oval|pear|marquise|cushion|emerald|princess; length, width, depth (mm)." },
+    "bezel": { "group": "setting", "summary": "Metal wall around a stone. around, height, thickness, lip." },
+    "prongs": { "group": "setting", "summary": "Claws holding a stone. around, count, style: claw|round|double, thickness." },
+    "halo": { "group": "setting", "summary": "Ring of small stones around a stone. around, stone_size, gap, gem." },
+    "frame": { "group": "setting", "summary": "Open metal outline around a stone at a distance. around, offset, width, thickness." },
+    "back-plate": { "group": "setting", "summary": "Solid metal back behind a stone. around, thickness, margin." },
+    "wire-wrap": { "group": "setting", "summary": "Wires wrapped around a stone. around, wires, thickness." },
+    "petals": { "group": "ornament", "summary": "Pointed petals radiating from a stone outline (lotus, flower). around, count, length, width, tilt, rows." },
+    "leaf": { "group": "ornament", "summary": "One leaf. around + angle, or position; length, width, rotation." },
+    "cloud": { "group": "ornament", "summary": "Ruyi cloud scroll motif. around + angle, or position; size." },
+    "scroll": { "group": "ornament", "summary": "Filigree spiral. around + angle, or position; size, turns, thickness." },
+    "granules": { "group": "ornament", "summary": "Metal beads along a stone outline. around, offset, size, count." },
+    "accent": { "group": "ornament", "summary": "One small faceted stone. around + angle + offset, or position; size, gem." },
+    "accent-row": { "group": "ornament", "summary": "Row of small stones along an outline arc. around, from, to (degrees), size, gem." },
+    "bail": { "group": "finding", "summary": "Hanger at the top. style: loop|tube|v; size." },
+    "jump-ring": { "group": "finding", "summary": "Small ring. position, size, thickness." },
+    "chain": { "group": "finding", "summary": "Chain from the bail out of frame. style: cable|rope|box; link." },
+    "cord": { "group": "finding", "summary": "Cord from the bail out of frame. thickness, color, knots." },
+    "ring-shank": { "group": "finding", "summary": "Ring band. inner (mm, default 17), width, thickness, profile: comfort|flat|knife, taper, split." },
+    "bangle-band": { "group": "finding", "summary": "Bangle band (metal or stone material). inner, width, thickness, profile." },
+    "bracelet-chain": { "group": "finding", "summary": "Chain bracelet loop. inner, link." },
+    "earring-hook": { "group": "finding", "summary": "French hook above the piece. size." },
+    "stud-post": { "group": "finding", "summary": "Earring post behind the piece. length." },
+    "brooch-pin": { "group": "finding", "summary": "Pin and catch on the back. length." },
+    "hair-stick": { "group": "finding", "summary": "Tapered hair pin below the piece. length." }
+  },
+  "metals": ["gold-18k-yellow", "gold-18k-rose", "gold-18k-white", "gold-14k-yellow", "gold-24k", "platinum", "silver-925"],
+  "stones": [
+    "jade-apple-green", "jade-imperial-green", "jade-icy", "jade-lavender", "jade-yellow", "jade-honey", "jade-black",
+    "jade-white", "jade-multicolor", "nephrite-white", "nephrite-green",
+    "diamond", "ruby", "sapphire", "emerald", "pearl", "onyx", "turquoise", "coral", "amber"
+  ]
+}

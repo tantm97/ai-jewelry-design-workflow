@@ -1,0 +1,70 @@
+{
+  "name": "Bamboo Leaf Hair Pin",
+  "category": "hair accessory",
+  "style": "scholar's studio",
+  "materials": [
+    "18K yellow gold",
+    "apple-green jadeite"
+  ],
+  "stone_shapes": [
+    "pear cabochon"
+  ],
+  "rationale": "A pear cabochon with three bamboo leaves on a tapered hair stick.",
+  "features": [
+    "pear cabochon",
+    "three leaves",
+    "tapered stick"
+  ],
+  "complexity": "medium",
+  "manufacturing": [
+    "Stick soldered to the back plate."
+  ],
+  "limitations": [],
+  "preservation": "creative",
+  "parents": [],
+  "model": {
+    "layout": "hair-pin",
+    "metal": "gold-18k-yellow",
+    "parts": [
+      {
+        "id": "stone",
+        "type": "cabochon",
+        "shape": "pear",
+        "length": 16,
+        "width": 11,
+        "height": 5,
+        "material": "jade-apple-green"
+      },
+      {
+        "type": "bezel",
+        "around": "stone"
+      },
+      {
+        "type": "leaf",
+        "around": "stone",
+        "angle": 150,
+        "length": 13,
+        "width": 4
+      },
+      {
+        "type": "leaf",
+        "around": "stone",
+        "angle": 200,
+        "length": 11,
+        "width": 3.6
+      },
+      {
+        "type": "leaf",
+        "around": "stone",
+        "angle": 240,
+        "length": 9,
+        "width": 3.2
+      },
+      {
+        "type": "hair-stick",
+        "length": 110
+      }
+    ]
+  },
+  "id": "leaf-hairpin"
+}

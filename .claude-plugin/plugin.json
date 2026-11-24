@@ -1,0 +1,10 @@
+{
+  "name": "jewelry-design",
+  "version": "0.1.0",
+  "description": "Claude-powered jewelry design studio: several distinct concepts per round from text, gemstone photos and references, rendered locally in the browser, reviewed in a local gallery, refined until approved. Jadeite and jade first.",
+  "author": { "name": "tantm97", "url": "https://github.com/tantm97" },
+  "homepage": "https://github.com/tantm97/ai-jewelry-design-workflow",
+  "repository": "https://github.com/tantm97/ai-jewelry-design-workflow",
+  "license": "Apache-2.0",
+  "keywords": ["jewelry", "jadeite", "jade", "gemstone", "design", "3d"]
+}

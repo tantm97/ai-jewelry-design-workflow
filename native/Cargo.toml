@@ -1,0 +1,29 @@
+[package]
+name = "jdw"
+version = "0.1.0"
+edition = "2021"
+description = "Project state, stone photos, rendering and gallery for the ai-jewelry-design-workflow Claude Code plugin"
+license = "Apache-2.0"
+repository = "https://github.com/tantm97/ai-jewelry-design-workflow"
+publish = false
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tiny_http = "0.12"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
