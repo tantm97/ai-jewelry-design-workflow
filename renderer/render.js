@@ -3,9 +3,9 @@
 //   spec=<url>     fetch a concept JSON directly (examples, tests)
 //   view=front|three-quarter|side|back|top   interactive=1   label=0
 import * as THREE from 'three';
-import { RoomEnvironment } from './vendor/RoomEnvironment.js';
+import { HDRLoader } from './vendor/HDRLoader.js';
 import { OrbitControls } from './vendor/OrbitControls.js';
-import { buildModel } from './build.js';
+import { buildModel, stoneDisclosure, captionNote } from './build.js';
 import { viewFor } from './layouts.js';
 
 const q = new URLSearchParams(location.search);
@@ -36,8 +36,10 @@ async function main() {
   const { concept, sources } = await load();
   const photos = {};
   const loader = new THREE.TextureLoader();
+  // Load only the photos this concept uses: the caption must never name another source.
+  const used = new Set(stoneDisclosure(concept.model).photos);
   await Promise.all(Object.entries(sources ?? {}).map(async ([sid, s]) => {
-    if (!s.cutout_url) return;
+    if (!used.has(sid) || !s.cutout_url) return;
     const tex = await loader.loadAsync(s.cutout_url);
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.anisotropy = 8;
@@ -47,17 +49,25 @@ async function main() {
   const built = buildModel(concept.model, { photos, sources });
   const W = innerWidth, H = innerHeight;
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
-  renderer.setPixelRatio(interactive ? devicePixelRatio : 1);
+  // Captures render at twice the output size; the browser scales the canvas down (supersampling).
+  renderer.setPixelRatio(interactive ? devicePixelRatio : 2);
   renderer.setSize(W, H);
-  renderer.toneMapping = THREE.NeutralToneMapping;
+  renderer.toneMapping = THREE.AgXToneMapping;
+  renderer.toneMappingExposure = 1.1;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   document.body.prepend(renderer.domElement);
 
   const scene = new THREE.Scene();
   const pmrem = new THREE.PMREMGenerator(renderer);
-  scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-  scene.environmentIntensity = 0.9;
+  // Studio lighting from a CC0 HDRI (Poly Haven, studio_small_09): soft boxes give metal and jade
+  // their highlights.
+  const hdr = await new HDRLoader().loadAsync('./vendor/studio_small_09_1k.hdr');
+  hdr.mapping = THREE.EquirectangularReflectionMapping;
+  scene.environment = pmrem.fromEquirectangular(hdr).texture;
+  hdr.dispose();
+  scene.environmentIntensity = 1.0;
+  scene.environmentRotation = new THREE.Euler(0, 1.2, 0);
   scene.add(built.root);
 
   // Frame everything except chains, cords and hair sticks, which run out of the picture.
@@ -94,15 +104,15 @@ async function main() {
   const sc = key.shadow.camera;
   sc.left = sc.bottom = -sphere.radius * 2.5; sc.right = sc.top = sphere.radius * 2.5; sc.near = 0.1; sc.far = sphere.radius * 20;
   scene.add(key, key.target);
-  const fill = new THREE.DirectionalLight(0xfff4e6, 0.6);
+  const fill = new THREE.DirectionalLight(0xfff4e6, 0.3);
   fill.position.copy(sphere.center).add(new THREE.Vector3(-sphere.radius * 3, sphere.radius, sphere.radius * 3));
   scene.add(fill);
 
   const errors = built.errors;
-  showErrors(errors);
+  const construction = built.construction ?? [];
+  showErrors([...errors, ...construction.map((c) => `construction: ${c}`)]);
   if (showLabel) {
-    const photoIds = Object.keys(photos);
-    const note = photoIds.length ? `stone from photo ${photoIds.join(', ')} · lighting and unseen sides reconstructed` : 'conceptual visualisation';
+    const note = captionNote(concept.model);
     document.getElementById('label').innerHTML = '';
     const left = document.createElement('span');
     const b = document.createElement('b');
@@ -126,19 +136,19 @@ async function main() {
   } else {
     renderer.render(scene, camera);
   }
-  window.__jdw = { errors };
-  document.title = errors.length ? 'rendered-with-errors' : 'rendered';
-  await report(errors);
+  window.__jdw = { errors, construction };
+  document.title = errors.length || construction.length ? 'rendered-with-errors' : 'rendered';
+  await report(errors, construction);
 }
 
 /** When jdw renders (report=1), tell it which spec problems the page found. */
-async function report(errors) {
+async function report(errors, construction = []) {
   if (q.get('report') !== '1') return;
   try {
     await fetch('/api/render-report', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ concept: q.get('concept') ?? `draft-${q.get('draft')}`, view, errors }),
+      body: JSON.stringify({ concept: q.get('concept') ?? `draft-${q.get('draft')}`, view, errors, construction }),
     });
   } catch {
     // jdw then says the report is missing; the error banner is still on the image.

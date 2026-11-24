@@ -35,6 +35,13 @@ pub struct StoneFacts {
     pub coverage: f64,
     pub confidence: f64,
     pub notes: Vec<String>,
+    /// Through-hole kept transparent in the cut-out (centre and diameter in photo pixels, ratio to the
+    /// stone's longer side, and millimetres when the size is known).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hole: Option<serde_json::Value>,
+    /// Where the stone sits inside the cut-out image (fractions left, top, right, bottom).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uv_box: Option<[f64; 4]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,6 +191,11 @@ pub fn add(
             coverage: c.coverage,
             confidence: c.confidence,
             notes: c.notes,
+            hole: c.hole.as_ref().map(|h| {
+                let mm = size_mm.map(|[l, w, _]| (h.ratio * l.max(w) * 10.0).round() / 10.0);
+                json!({ "center": h.center, "diameter": h.diameter, "ratio": h.ratio, "diameter_mm": mm })
+            }),
+            uv_box: Some(c.uv_box),
         })
     } else {
         None
@@ -228,6 +240,9 @@ pub fn render_info(dir: &Path) -> Result<serde_json::Map<String, serde_json::Val
                     "length_mm": length,
                     "width_mm": width,
                     "height_mm": s.size_mm.map(|v| v[2]).filter(|h| *h > 0.0),
+                    "hole_ratio": st.hole.as_ref().and_then(|h| h["ratio"].as_f64()),
+                    "colour": st.dominant_colours.first().and_then(|c| c["hex"].as_str()),
+                    "uv_box": st.uv_box,
                     "cutout_url": format!("/files/sources/{}", st.cutout),
                 }),
             );

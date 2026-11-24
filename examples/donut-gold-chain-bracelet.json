@@ -1,0 +1,54 @@
+{
+  "name": "Gold Chain Bracelet with a Donut",
+  "category": "bracelet",
+  "style": "delicate, modern",
+  "materials": [
+    "18K yellow gold",
+    "jadeite donut"
+  ],
+  "stone_shapes": [
+    "donut"
+  ],
+  "rationale": "Gold wire connectors hook through the hole on each side to polished beads, and a fine cable chain completes the bracelet.",
+  "features": [
+    "wire connectors through the hole",
+    "gold beads",
+    "fine cable chain"
+  ],
+  "complexity": "low",
+  "manufacturing": [
+    "0.6 mm wire loops closed after threading; jump rings join the beads to the chain."
+  ],
+  "limitations": [
+    "The clasp is outside the view."
+  ],
+  "preservation": "creative",
+  "parents": [],
+  "model": {
+    "layout": "bracelet",
+    "metal": "gold-18k-yellow",
+    "parts": [
+      {
+        "id": "buckle",
+        "type": "donut",
+        "outer": 14,
+        "inner": 3.5,
+        "thickness": 4.5,
+        "material": "jade-icy"
+      },
+      {
+        "type": "bracelet-thread",
+        "material": "gold-18k-yellow",
+        "thickness": 0.6,
+        "bead": {
+          "size": 3.5
+        }
+      },
+      {
+        "type": "chain-band",
+        "link": 1.6
+      }
+    ]
+  },
+  "id": "donut-gold-chain-bracelet"
+}

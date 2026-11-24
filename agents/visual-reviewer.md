@@ -16,11 +16,19 @@ Check each concept:
 2. **Brief compliance**: type, metal, style words, constraints ("keep the stone", "no diamonds").
 3. **Construction plausibility**: parts that float or do not touch (bail, hook, ornaments), a setting
    that would not hold the stone, prongs on a fragile edge, a shank too thin, disproportionate
-   findings.
+   findings. `jdw preview` already refuses gaps it can measure; you look for what it cannot: a wire
+   or cord crossing the stone's face, a thread that does not pass through the hole, a bead not
+   against the rim, a band that does not continue from the beads, a piece that could not be worn.
+   A complete piece has its chain, cord or band: a pendant alone is not a necklace.
 4. **Render problems**: red error banner, missing parts, parts intersecting the stone, clipped
    framing, a stone rendered with the wrong shape or size.
 5. **Card versus image**: the features and rationale describe what the image shows.
-6. **Round diversity**: name pairs of concepts that are near-duplicates (differ on fewer than three of:
+6. **Showcase images** (when given): the jewelry matches its concept; a photo stone's face shows the
+   photo (same pattern and colours as the cut-out, not recoloured or relit); the scene suits the
+   piece (wrist only for bracelets); nothing floats, sinks into the skin or the surface; the image
+   reads like a product photograph (in focus on the stone, background soft). Report what to change
+   in the spec or the scene choice.
+7. **Round diversity**: name pairs of concepts that are near-duplicates (differ on fewer than three of:
    structure, setting, composition, materials, language, ornament, proportion, influence, use).
 
 Rules: no scores, no praise, no generic advice. Every finding names the concept, what is wrong, where,

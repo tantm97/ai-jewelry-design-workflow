@@ -60,7 +60,9 @@ Required: name, category, style, rationale, complexity, model. Card texts use th
   `amber`.
 - **The user's stone**: `{"photo": "S1"}` (a source added with role `stone`). The photo's own pixels
   are shown on the front; size defaults to the measured size (`--size`) or the photo's aspect.
-  Shape defaults to `photo` (the photo's outline).
+  Shape defaults to `photo` (the photo's outline). A **photo donut** (`"type": "donut", "material":
+  {"photo": "S1"}`) takes `outer` from the size and `inner` from the hole the cut-out found; its face
+  shows the photo, its sides the stone's average colour.
 - Custom colour: `{"color": "#7a1f2b", "kind": "enamel"}` (or `"kind": "metal"`).
 - Cords: `cord-red`, `cord-black`, `cord-brown`, `cord-gold`, `cord-green`, `cord-white` (via the
   `cord` part's `color`).
@@ -119,6 +121,27 @@ Ornaments sit just behind the stone's girdle so they never cover the stone; `"z"
 | `stud-post` | `length` [10] |
 | `brooch-pin` | `length` |
 | `hair-stick` | `length` [110] |
+
+### Threads (stones with a hole: `donut`, `bead`, a photo donut)
+
+A thread replaces the layout's bail, chain or bracelet chain. It is built through the stone's hole, so
+it always passes through it and rests on the stone.
+
+| type | layouts | parameters |
+|---|---|---|
+| `chain-through` | pendant, necklace, charm | `style` cable\|rope\|box [cable] · `link` [1.2] · `side` front\|back (the strand that crosses the face) |
+| `cord-loop` | pendant, necklace, charm | lark's head through the hole. `color` [black] · `thickness` [1.5] · `wraps` (wrapped knots above, 0–4) [2] |
+| `bracelet-thread` | bracelet | cord or wire round each side bar to a spacer bead. `material` `cord-<colour>` or a metal [cord-red] · `thickness` [0.8 cord, 0.6 wire] · `bead` {`size` [3.5], `material` [model metal]} |
+| `braided-band` | bracelet | flat macramé band from bead to bead round the wrist. `color` [red] · `width` [4] · `thickness` [2] · `strands` [4] · `inner` (wrist) [56] |
+| `chain-band` | bracelet | fine chain from bead to bead. `style` · `link` [1.6] · `inner` [56] |
+
+A thread on a stone without a hole is a spec error. Bracelet stones should be small (10–16 mm).
+
+## Construction check
+
+Every part must touch the stone or a part joined to it (within 0.1 mm). `jdw preview` lists each part
+that does not as `construction`, with its gap in mm, and `jdw concept add` refuses such drafts (and
+drafts never previewed). Fix by moving the part (`offset`, `angle`, `z`) or adding what joins it.
 
 ## Example
 

@@ -10,8 +10,56 @@ use crate::ids;
 use crate::project;
 use crate::sources;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::Path;
+
+/// File in which `jdw preview` records the construction check of each draft model it rendered.
+pub const CHECKS_FILE: &str = "drafts/previews/checks.json";
+
+/// Content key of a draft's model: the construction check depends on the model only.
+pub fn model_key(v: &Value) -> String {
+    format!("{:x}", Sha256::digest(v["model"].to_string().as_bytes()))
+}
+
+/// Records the construction problems the renderer found for a draft model.
+pub fn record_check(dir: &Path, v: &Value, problems: &[String]) -> Result<()> {
+    let path = dir.join(CHECKS_FILE);
+    let mut all: Map<String, Value> = if path.is_file() {
+        fsx::read_json(&path).unwrap_or_default()
+    } else {
+        Map::new()
+    };
+    all.insert(model_key(v), json!(problems));
+    // Keep the file small: the newest 500 checks are plenty for a session.
+    while all.len() > 500 {
+        let Some(k) = all.keys().next().cloned() else {
+            break;
+        };
+        all.remove(&k);
+    }
+    fsx::write_json(&path, &Value::Object(all))
+}
+
+/// The construction problems recorded for this model, or an error when it was never previewed.
+fn construction_of(dir: &Path, v: &Value) -> std::result::Result<Vec<String>, String> {
+    let path = dir.join(CHECKS_FILE);
+    let all: Map<String, Value> = if path.is_file() {
+        fsx::read_json(&path).unwrap_or_default()
+    } else {
+        Map::new()
+    };
+    match all.get(&model_key(v)).and_then(Value::as_array) {
+        Some(list) => Ok(list
+            .iter()
+            .filter_map(|e| e.as_str().map(str::to_string))
+            .collect()),
+        None => Err(
+            "not previewed: run `jdw preview` on it first (the construction check runs there)"
+                .into(),
+        ),
+    }
+}
 
 pub struct Catalog {
     layouts: Vec<String>,
@@ -306,7 +354,15 @@ pub fn add(dir: &Path, round_n: u32, files: &[std::path::PathBuf]) -> Result<Vec
         let text = fsx::read_string(f)?;
         match serde_json::from_str::<Value>(&text) {
             Ok(v) => {
-                let errs = validate(&v, &cat, &stones, &known);
+                let mut errs = validate(&v, &cat, &stones, &known);
+                if errs.is_empty() {
+                    match construction_of(dir, &v) {
+                        Ok(list) => {
+                            errs.extend(list.into_iter().map(|e| format!("construction: {e}")))
+                        }
+                        Err(e) => errs.push(e),
+                    }
+                }
                 if errs.is_empty() {
                     parsed.push(v);
                 } else {
@@ -436,6 +492,10 @@ mod tests {
         b["complexity"] = json!("extreme");
         let bad = root.join("b.json");
         std::fs::write(&bad, b.to_string()).unwrap();
+        // Never previewed: refused.
+        let err = add(&dir, 1, std::slice::from_ref(&ok)).unwrap_err();
+        assert!(err.message.contains("not previewed"), "{}", err.message);
+        record_check(&dir, &good(), &[]).unwrap();
         assert!(add(&dir, 1, &[ok.clone(), bad]).is_err());
         assert!(project::load_round(&dir, 1).unwrap().concepts.is_empty());
         let added = add(&dir, 1, &[ok.clone(), ok.clone()]).unwrap();
@@ -443,5 +503,25 @@ mod tests {
         assert_eq!(add(&dir, 1, &[ok]).unwrap(), vec!["R1-03"]);
         assert_eq!(load(&dir, "R1-02").unwrap()["id"], "R1-02");
         assert!(load(&dir, "../x").is_err());
+    }
+
+    #[test]
+    fn add_refuses_construction_problems() {
+        let root = temp_root("construction");
+        let (dir, _) = project::create(&root, "C", "en", None).unwrap();
+        project::new_round(&dir, "", None).unwrap();
+        let mut floating = good();
+        floating["model"]["parts"][1] = json!({ "type": "granules", "around": "s", "offset": 1.2 });
+        let f = root.join("f.json");
+        std::fs::write(&f, floating.to_string()).unwrap();
+        record_check(
+            &dir,
+            &floating,
+            &["part 2 (granules): does not touch the piece (0.75 mm from the piece)".into()],
+        )
+        .unwrap();
+        let err = add(&dir, 1, &[f]).unwrap_err();
+        assert!(err.message.contains("0.75 mm"), "{}", err.message);
+        assert!(project::load_round(&dir, 1).unwrap().concepts.is_empty());
     }
 }

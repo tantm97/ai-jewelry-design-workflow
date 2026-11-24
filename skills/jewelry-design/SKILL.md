@@ -43,6 +43,7 @@ spec in a session.
 | Draft check | `jdw preview <p> <draft.json>... [--view front]` → PNGs in `<p>/drafts/previews/` |
 | Add concepts | `jdw concept add <p> --round <n> <draft.json>...` (all or nothing; ids R<n>-01…) |
 | Render | `jdw render <p> [--round n] [--concept R1-02] [--view front --view side]` |
+| Showcase | `jdw showcase <p> --concept R1-02 --scene bokeh-blue [--scene wrist] [--size 1200] [--samples 256]` (path traced product photo, ~2 min each; run in the background) |
 | Gallery | `jdw gallery <p> --open` (run in the background; it keeps serving) |
 | Feedback | arrives automatically with the user's next message; else `jdw feedback <p> --mark-delivered` |
 | Decision | `jdw decide <p> --approve R2-03` (only when the user says so) |
@@ -67,7 +68,8 @@ Projects live in `./jewelry-projects/` of the folder Claude Code runs in.
   construction to follow), `style`, `material`, `element` (a motif to borrow), `design` (an earlier
   design). **If a role is unclear, ask** before planning.
 - `jdw source add` each image. For a stone, open the `cutout_file` it prints and check the
-  outline. Confidence under 0.6, or a cut-out that misses part of the stone: ask for a photo on a
+  outline. A donut or bi photo reports its `hole` (diameter in mm when `--size` is given): the hole
+  stays open in the cut-out and a `donut` part with `{"photo": "S1"}` takes its sizes from it. Confidence under 0.6, or a cut-out that misses part of the stone: ask for a photo on a
   plain, evenly lit background, stone fully in frame. Ask for dimensions if they matter and are
   unknown (size changes proportions); otherwise assume and say so.
 - Describe what you see in the stone (shape, colour distribution, texture, translucency, marks,
@@ -99,7 +101,9 @@ Knowledge for decisions: [knowledge/jadeite.md](references/knowledge/jadeite.md)
 1. `jdw round new <p> --request "..."` (with `--from <n>` when refining).
 2. Write one draft per concept to `jewelry-projects/<p>/drafts/round-<n>/<slug>.json`
    ([spec-format](references/spec-format.md); examples in `${CLAUDE_PLUGIN_ROOT}/examples/`).
-3. `jdw preview <p> <drafts...>`. Fix every `spec_errors` entry.
+3. `jdw preview <p> <drafts...>`. Fix every `spec_errors` and every `construction` entry (a part
+   that does not touch the piece, with its gap in mm) before the review; `jdw concept add` refuses
+   drafts with construction problems or never previewed.
 4. Review: launch the **`jewelry-design:visual-reviewer`** agent (not any other plugin's reviewer) with the brief, the draft paths, the preview PNG
    paths and the stone cut-out paths. Apply its fixes to the drafts and preview again, at most **two
    correction passes**. Remaining issues are shown to the user, never hidden.
@@ -107,6 +111,17 @@ Knowledge for decisions: [knowledge/jadeite.md](references/knowledge/jadeite.md)
 
 Do not read every render yourself in the main conversation: the reviewer does that. Look at an image
 yourself only to answer the user or to settle a disagreement.
+
+### Complete, wearable pieces
+
+Every concept is a whole piece someone could wear: a necklace has its chain or cord, a bracelet its
+band, earrings their hooks. Nothing floats: the construction check enforces it.
+
+**Stones with a hole** (donut, bi, bead) asked for as a necklace, pendant or bracelet are threaded
+first: chain through the hole, cord in a lark's head with wrapped knots, bracelet cord or wire to gold
+spacer beads with a braided or chain band (see [spec-format](references/spec-format.md) §Threads and
+`examples/donut-*.json`). Do not drill, glue or clamp the stone unless the user asks. A round still
+spreads the other axes (metal, cord colour, band, beads, knots, proportion).
 
 ### 6. Gallery
 
@@ -128,10 +143,21 @@ constraints; going back to an earlier round means branching from its concepts.
 Extra views for selected designs: `jdw render <p> --concept <id> --view front --view side --view back`
 and say they are reconstructed views of the same geometry.
 
+### Showcase images
+
+When the user selects or approves designs, or asks for demo/product images, offer showcase images:
+path-traced product photos of the same geometry in a scene: `studio` (light sweep), `bokeh-blue` or
+`bokeh-warm` (piece in focus, soft lights behind), `suede` (standing on a suede surface), `wrist`
+(bracelets and bangles only, on a wrist form). Pick scenes that suit the piece, run `jdw showcase` in
+the background (about 2 minutes per image at 1200 px, 256 samples; say so), then have the
+`jewelry-design:visual-reviewer` check them and give the user the files (they also appear in the
+gallery). A photo stone's face keeps the photo's own pixels; its sides, back and the light around it are
+reconstructed: say so. Images are never overwritten.
+
 ### 8. Delivery
 
-When the user approves a final design (gallery or explicit chat): `jdw export <p>`. Summarise
-what is in the package and repeat that it is conceptual: dimensions are indicative and a bench
+When the user approves a final design (gallery or explicit chat): `jdw export <p>` (renders,
+showcase images with their notes, the design sheet). Summarise what is in the package and repeat that it is conceptual: dimensions are indicative and a bench
 jeweller or CAD designer must confirm construction.
 
 ## When the parts library cannot express an idea

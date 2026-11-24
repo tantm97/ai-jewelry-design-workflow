@@ -42,7 +42,9 @@ presets when the user gave none and say which. Spread jewelry types if the user 
 The user gave only a stone. Read its shape, size, colour, translucency, marks and any hole, then
 propose **types that suit it** and say why in each rationale. Typical fits:
 - oval/round cabochon → pendant, ring, brooch, earrings if a pair;
-- donut / peace buckle → cord pendant, bail pendant, bracelet centre;
+- donut / peace buckle → threaded first: chain through the hole, cord lark's head with wrapped
+  knots, bracelet centre on a braided cord or fine chain with spacer beads; then bail or frame
+  pendants for variety;
 - plaque (pai) → pendant on cord or chain, brooch;
 - bead(s) → earring drops, bracelet, pendant drop;
 - bangle → bangle with or without metal accents;

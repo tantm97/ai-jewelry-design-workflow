@@ -1,0 +1,58 @@
+{
+  "name": "Red Braided Bracelet with a Donut",
+  "category": "bracelet",
+  "style": "traditional, lucky red",
+  "materials": [
+    "red cord",
+    "18K yellow gold beads",
+    "jadeite donut"
+  ],
+  "stone_shapes": [
+    "donut"
+  ],
+  "rationale": "A small donut sits on the back of the wrist; a thin red cord loops through its hole on each side and runs through a gold bead into a braided band.",
+  "features": [
+    "thin cord through the hole",
+    "gold spacer beads",
+    "flat braided band"
+  ],
+  "complexity": "low",
+  "manufacturing": [
+    "Macrame square-knot band; adjustable sliding knot underneath (outside the view)."
+  ],
+  "limitations": [
+    "The sliding knot is not drawn."
+  ],
+  "preservation": "creative",
+  "parents": [],
+  "model": {
+    "layout": "bracelet",
+    "metal": "gold-18k-yellow",
+    "parts": [
+      {
+        "id": "buckle",
+        "type": "donut",
+        "outer": 14,
+        "inner": 4,
+        "thickness": 4.5,
+        "material": "jade-black"
+      },
+      {
+        "type": "bracelet-thread",
+        "material": "cord-red",
+        "thickness": 0.8,
+        "bead": {
+          "size": 3.5,
+          "material": "gold-18k-yellow"
+        }
+      },
+      {
+        "type": "braided-band",
+        "color": "red",
+        "width": 4,
+        "thickness": 2
+      }
+    ]
+  },
+  "id": "donut-red-braided-bracelet"
+}

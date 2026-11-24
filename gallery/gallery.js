@@ -7,7 +7,7 @@ const T = {
     selected: 'Selected', approved: 'Approved', rejected: 'Rejected', compare: 'Compare',
     note: 'Note for the whole round', notePlaceholder: 'e.g. warmer gold, fewer petals, more traditional',
     send: 'Send to Claude', comment: 'Comment', round: 'Round', select: 'Select', approve: 'Approve',
-    reject: 'Reject', notRendered: 'Not rendered yet', addComment: 'Comment…', view3d: '3D',
+    reject: 'Reject', notRendered: 'Not rendered yet', addComment: 'Comment…', view3d: '3D', showcase: 'Showcase',
     rationale: 'Why this design', features: 'Distinctive features', materials: 'Materials',
     stoneShapes: 'Stone shapes', manufacturing: 'Construction notes (conceptual)', limitations: 'Limitations',
     parents: 'Based on', complexity: 'complexity', originalStone: 'Original', cutout: 'Cut-out',
@@ -24,7 +24,7 @@ const T = {
     selected: 'Đã chọn', approved: 'Đã duyệt', rejected: 'Đã loại', compare: 'So sánh',
     note: 'Ghi chú chung cho vòng này', notePlaceholder: 'ví dụ: vàng ấm hơn, ít cánh hơn, truyền thống hơn',
     send: 'Gửi cho Claude', comment: 'Nhận xét', round: 'Vòng', select: 'Chọn', approve: 'Duyệt',
-    reject: 'Loại', notRendered: 'Chưa có ảnh', addComment: 'Nhận xét…', view3d: '3D',
+    reject: 'Loại', notRendered: 'Chưa có ảnh', addComment: 'Nhận xét…', view3d: '3D', showcase: 'Ảnh trưng bày',
     rationale: 'Ý tưởng', features: 'Điểm nổi bật', materials: 'Chất liệu', stoneShapes: 'Dáng đá',
     manufacturing: 'Ghi chú chế tác (ý tưởng)', limitations: 'Giới hạn', parents: 'Dựa trên',
     complexity: 'độ phức tạp', originalStone: 'Ảnh gốc', cutout: 'Đã tách nền',
@@ -125,8 +125,11 @@ function card(c) {
   const fin = finalDecision(c);
   const st = state(c);
   const view = c.renders?.[0];
+  // The newest showcase image (a product photo) is the best thumbnail when there is one.
+  const shot = c.showcase?.length ? `/files/showcase/${encodeURIComponent(c.showcase[c.showcase.length - 1])}` : null;
   const thumb = el('button', { class: 'thumb', onclick: () => openDetail(c), 'aria-label': c.name },
-    view ? el('img', { src: renderUrl(c, view), alt: c.name, loading: 'lazy' }) : el('span', { class: 'none' }, t('notRendered')),
+    shot ? el('img', { src: shot, alt: c.name, loading: 'lazy' })
+      : view ? el('img', { src: renderUrl(c, view), alt: c.name, loading: 'lazy' }) : el('span', { class: 'none' }, t('notRendered')),
     el('span', { class: 'badge' }, c.id));
   if (st) {
     const text = st === 'approved' ? t('final') : st === 'rejected' ? t('rejected') : st === 'draft-approved' ? `${t('approve')}?` : `${t('reject')}?`;
@@ -194,17 +197,23 @@ function openDetail(c) {
     listBlock(t('limitations'), c.limitations), listBlock(t('parents'), c.parents));
   $('#d-fields').replaceChildren(fields);
 
-  const views = [...(c.renders ?? []), '3d'];
+  // Showcase images (product photos) come first: they are what the user asked for.
+  const shots = (c.showcase ?? []).map((f) => `showcase:${f}`);
+  const views = [...shots, ...(c.renders ?? []), '3d'];
   const show = (v) => {
     $('#views').querySelectorAll('button').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.v === v)));
     $('#stage').replaceChildren(v === '3d'
       ? el('iframe', { src: `/r/render.html?concept=${encodeURIComponent(c.id)}&interactive=1&label=0`, title: `${c.name} 3D` })
-      : el('img', { src: renderUrl(c, v), alt: `${c.name} ${v}` }));
+      : v.startsWith('showcase:')
+        ? el('img', { src: `/files/showcase/${encodeURIComponent(v.slice(9))}`, alt: `${c.name} ${v.slice(9)}` })
+        : el('img', { src: renderUrl(c, v), alt: `${c.name} ${v}` }));
   };
   $('#views').replaceChildren(...views.map((v) => {
     const b = el('button', { role: 'tab', onclick: () => show(v) });
     b.dataset.v = v;
-    b.textContent = v === '3d' ? t('view3d') : (T[lang].views[v] ?? v);
+    b.textContent = v === '3d' ? t('view3d')
+      : v.startsWith('showcase:') ? `${t('showcase')} · ${v.slice(9).replace(/\.png$/, '').replace(`${c.id}-`, '')}`
+        : (T[lang].views[v] ?? v);
     return b;
   }));
   show(views[0]);
@@ -229,7 +238,8 @@ function openCompare() {
   const r = round();
   const chosen = r.concepts.filter((c) => draft.items[c.id]?.selected);
   $('#compare-grid').replaceChildren(...chosen.map((c) => el('figure', {},
-    c.renders?.[0] ? el('img', { src: renderUrl(c, c.renders[0]), alt: c.name }) : el('div', { class: 'thumb' }, el('span', { class: 'none' }, t('notRendered'))),
+    c.showcase?.length ? el('img', { src: `/files/showcase/${encodeURIComponent(c.showcase[c.showcase.length - 1])}`, alt: c.name })
+      : c.renders?.[0] ? el('img', { src: renderUrl(c, c.renders[0]), alt: c.name }) : el('div', { class: 'thumb' }, el('span', { class: 'none' }, t('notRendered'))),
     el('figcaption', {}, el('b', {}, `${c.id} · ${c.name}`), [c.category, c.style].filter(Boolean).join(' · '), el('br'), (c.materials ?? []).join(', ')))));
   $('#comparer').showModal();
 }

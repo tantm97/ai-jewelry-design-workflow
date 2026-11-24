@@ -4,7 +4,10 @@
 
 | Component | Version | Licence |
 |---|---|---|
-| three.js (`three.module.js`, `three.core.js`, `OrbitControls.js`, `RoomEnvironment.js`) | r181 (0.181.0) | MIT, see `renderer/vendor/three-LICENSE` |
+| three.js (`three.module.js`, `three.core.js`, `OrbitControls.js`, `RoomEnvironment.js`, `HDRLoader.js`, `Pass.js`) | r181 (0.181.0) | MIT, see `renderer/vendor/three-LICENSE` |
+| three-gpu-pathtracer (`three-gpu-pathtracer.module.js`, the package's `build/index.module.js`; its imports of `three-mesh-bvh` and `Pass.js` rewritten to the files beside it) | 0.0.24 | MIT, see `renderer/vendor/three-gpu-pathtracer-LICENSE` |
+| three-mesh-bvh (`three-mesh-bvh.module.js`, the package's `build/index.module.js`) | 0.9.1 | MIT, see `renderer/vendor/three-mesh-bvh-LICENSE` |
+| studio_small_09 HDRI, 1k (`studio_small_09_1k.hdr`), Poly Haven | downloaded 2026-11-24 | CC0 1.0 |
 
 ## Rust crates compiled into `jdw`
 

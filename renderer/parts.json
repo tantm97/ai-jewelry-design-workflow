@@ -31,7 +31,12 @@
     "earring-hook": { "group": "finding", "summary": "French hook above the piece. size." },
     "stud-post": { "group": "finding", "summary": "Earring post behind the piece. length." },
     "brooch-pin": { "group": "finding", "summary": "Pin and catch on the back. length." },
-    "hair-stick": { "group": "finding", "summary": "Tapered hair pin below the piece. length." }
+    "hair-stick": { "group": "finding", "summary": "Tapered hair pin below the piece. length." },
+    "chain-through": { "group": "finding", "summary": "Chain through a holed stone; the stone hangs on it (no bail). style: cable|rope|box; link (mm); side: front|back (strand that crosses the face)." },
+    "cord-loop": { "group": "finding", "summary": "Cord folded through the hole in a lark's head with wrapped knots above. color; thickness (mm); wraps (0-4)." },
+    "bracelet-thread": { "group": "finding", "summary": "Bracelet: cord or metal wire looped through the hole round each side bar, out to spacer beads. material: cord-<colour>|<metal>; thickness; bead: {size, material}." },
+    "braided-band": { "group": "finding", "summary": "Bracelet band of braided (macrame) cord from bead to bead round the wrist. color; width; thickness; strands; inner (wrist, mm)." },
+    "chain-band": { "group": "finding", "summary": "Bracelet band of fine chain from bead to bead round the wrist. style: cable|rope|box; link; inner (wrist, mm)." }
   },
   "metals": ["gold-18k-yellow", "gold-18k-rose", "gold-18k-white", "gold-14k-yellow", "gold-24k", "platinum", "silver-925"],
   "stones": [

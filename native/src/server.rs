@@ -23,6 +23,109 @@ pub struct Ctx {
     pub drafts: Vec<Value>,
     /// Render reports posted by the page: "<concept>/<view>" -> errors.
     pub reports: Mutex<HashMap<String, Value>>,
+    /// Showcase renders waiting for their image, by one-time token.
+    pub showcase: Mutex<HashMap<String, ShowcaseSlot>>,
+}
+
+/// One showcase render: the image size it must have, and what the page delivered.
+pub struct ShowcaseSlot {
+    pub size: u32,
+    /// The PNG, or the reason the page gave up (construction problems, a render error).
+    pub result: Option<std::result::Result<Vec<u8>, String>>,
+    /// Samples the page reports it reached.
+    pub samples: Option<u32>,
+}
+
+/// Largest showcase image accepted from the page.
+pub const MAX_SHOWCASE_PNG: usize = 40 * 1024 * 1024;
+
+fn query_value(url: &str, key: &str) -> Option<String> {
+    url.split_once('?')?.1.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        (k == key).then(|| v.to_string())
+    })
+}
+
+/// Checks a delivered showcase image: a PNG of exactly `size` x `size`, read without decoding a
+/// larger picture than announced.
+pub fn check_showcase_png(body: &[u8], size: u32) -> std::result::Result<(), String> {
+    let reader =
+        image::ImageReader::with_format(std::io::Cursor::new(body), image::ImageFormat::Png);
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|e| format!("not a PNG: {e}"))?;
+    if (w, h) != (size, size) {
+        return Err(format!("expected {size}x{size}, got {w}x{h}"));
+    }
+    image::load_from_memory_with_format(body, image::ImageFormat::Png)
+        .map(|_| ())
+        .map_err(|e| format!("the PNG does not decode: {e}"))
+}
+
+fn showcase_post(mut req: Request, ctx: &Ctx, path: &str, url: &str) {
+    let token = query_value(url, "token").unwrap_or_default();
+    let known = ctx
+        .showcase
+        .lock()
+        .ok()
+        .map(|m| m.get(&token).map(|s| (s.size, s.result.is_some())))
+        .unwrap_or(None);
+    let Some((size, delivered)) = known else {
+        return json_response(req, 403, &json!({ "error": "unknown showcase token" }));
+    };
+    if delivered {
+        return json_response(req, 409, &json!({ "error": "already delivered" }));
+    }
+    let limit = if path == "/api/showcase/result" {
+        MAX_SHOWCASE_PNG
+    } else {
+        feedback::MAX_BODY
+    };
+    let mut body = Vec::new();
+    let read = req
+        .as_reader()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut body);
+    if read.is_err() || body.len() > limit {
+        return json_response(req, 413, &json!({ "error": "body too large" }));
+    }
+    let (status, outcome): (u16, std::result::Result<Vec<u8>, String>) =
+        if path == "/api/showcase/result" {
+            match check_showcase_png(&body, size) {
+                Ok(()) => (200, Ok(body)),
+                Err(e) => (
+                    400,
+                    Err(format!("the page delivered an invalid image: {e}")),
+                ),
+            }
+        } else {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let reasons: Vec<String> = v["problems"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .take(50)
+                        .filter_map(|e| e.as_str())
+                        .map(|e| e.chars().take(400).collect())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let msg = if reasons.is_empty() {
+                "the page could not render the concept".to_string()
+            } else {
+                reasons.join("; ")
+            };
+            (200, Err(msg))
+        };
+    let samples = query_value(url, "samples").and_then(|v| v.parse::<u32>().ok());
+    if let Ok(mut m) = ctx.showcase.lock() {
+        if let Some(slot) = m.get_mut(&token) {
+            slot.result = Some(outcome);
+            slot.samples = samples;
+        }
+    }
+    let ok = status == 200;
+    json_response(req, status, &json!({ "ok": ok }))
 }
 
 pub struct Running {
@@ -124,6 +227,9 @@ fn handle(mut req: Request, ctx: &Ctx, port: u16) {
     }
     let url = req.url().to_string();
     let path = url.split('?').next().unwrap_or("").to_string();
+    if post && (path == "/api/showcase/result" || path == "/api/showcase/failed") {
+        return showcase_post(req, ctx, &path, &url);
+    }
     if post {
         let mut body = Vec::new();
         let limited = req
@@ -145,8 +251,25 @@ fn handle(mut req: Request, ctx: &Ctx, port: u16) {
             "/api/render-report" => {
                 let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 if let (Some(c), Some(view)) = (v["concept"].as_str(), v["view"].as_str()) {
+                    // Untrusted body: keep only lists of short strings.
+                    let list = |x: &Value| -> Value {
+                        Value::Array(
+                            x.as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .take(200)
+                                        .filter_map(|e| e.as_str())
+                                        .map(|e| json!(e.chars().take(400).collect::<String>()))
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                        )
+                    };
                     if let Ok(mut r) = ctx.reports.lock() {
-                        r.insert(format!("{c}/{view}"), v["errors"].clone());
+                        r.insert(
+                            format!("{c}/{view}"),
+                            json!({ "errors": list(&v["errors"]), "construction": list(&v["construction"]) }),
+                        );
                     }
                 }
                 json_response(req, 200, &json!({ "ok": true }))
@@ -242,6 +365,11 @@ pub fn project_file(ctx: &Ctx, rel: &str) -> Option<PathBuf> {
             let (r, _) = ids::parse_concept_id(id)?;
             ok.then(|| ids::round_dir(&ctx.dir, r).join("renders").join(name))
         }
+        "showcase" => {
+            let id = crate::showcase::parse_file_name(name)?;
+            let (r, _) = ids::parse_concept_id(&id)?;
+            Some(ids::round_dir(&ctx.dir, r).join("showcase").join(name))
+        }
         _ => None,
     }
 }
@@ -272,6 +400,10 @@ pub fn summary(ctx: &Ctx) -> Result<Value> {
             if let Some(o) = c.as_object_mut() {
                 o.remove("model");
                 o.insert("renders".into(), json!(rendered_views(&ctx.dir, id)));
+                o.insert(
+                    "showcase".into(),
+                    json!(crate::showcase::files_of(&ctx.dir, id)),
+                );
                 o.insert("decision".into(), json!(decisions.get(id)));
             }
             cs.push(c);
@@ -302,6 +434,93 @@ pub fn summary(ctx: &Ctx) -> Result<Value> {
 mod tests {
     use super::*;
 
+    /// Raw HTTP POST to the loopback server; returns the status code.
+    fn post(port: u16, path: &str, body: &[u8]) -> u16 {
+        use std::io::Write;
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        s.write_all(head.as_bytes()).unwrap();
+        s.write_all(body).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp.split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn showcase_results_are_checked() {
+        let ctx = Arc::new(Ctx {
+            dir: PathBuf::from("/nonexistent"),
+            project_id: "p".into(),
+            drafts: Vec::new(),
+            reports: Mutex::new(HashMap::new()),
+            showcase: Mutex::new(HashMap::new()),
+        });
+        ctx.showcase.lock().unwrap().insert(
+            "tok".into(),
+            ShowcaseSlot {
+                size: 64,
+                result: None,
+                samples: None,
+            },
+        );
+        let running = start(Arc::clone(&ctx), 0).unwrap();
+        let mut png = Vec::new();
+        image::RgbaImage::new(64, 64)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        // A token no showcase issued: refused, nothing stored.
+        assert_eq!(
+            post(running.port, "/api/showcase/result?token=nope", &png),
+            403
+        );
+        // Not a PNG for a valid token: refused and recorded as a failed render.
+        assert_eq!(
+            post(running.port, "/api/showcase/result?token=tok", b"not a png"),
+            400
+        );
+        assert!(matches!(
+            ctx.showcase.lock().unwrap()["tok"].result,
+            Some(Err(_))
+        ));
+        // A second delivery for the same token is refused.
+        assert_eq!(
+            post(
+                running.port,
+                "/api/showcase/result?token=tok&samples=9",
+                &png
+            ),
+            409
+        );
+        // A fresh token with a valid PNG of the right size is accepted.
+        ctx.showcase.lock().unwrap().insert(
+            "ok".into(),
+            ShowcaseSlot {
+                size: 64,
+                result: None,
+                samples: None,
+            },
+        );
+        assert_eq!(
+            post(
+                running.port,
+                "/api/showcase/result?token=ok&samples=256",
+                &png
+            ),
+            200
+        );
+        let slots = ctx.showcase.lock().unwrap();
+        assert!(matches!(slots["ok"].result, Some(Ok(_))));
+        assert_eq!(slots["ok"].samples, Some(256));
+        drop(slots);
+        running.stop();
+    }
+
     #[test]
     fn host_and_origin() {
         assert!(allowed(Some("127.0.0.1:4817"), None, false, 4817));
@@ -326,6 +545,7 @@ mod tests {
     #[test]
     fn file_patterns() {
         let ctx = Ctx {
+            showcase: Mutex::new(HashMap::new()),
             dir: PathBuf::from("/p"),
             project_id: "p".into(),
             drafts: Vec::new(),
@@ -338,6 +558,9 @@ mod tests {
         assert!(project_file(&ctx, "renders/R1-02-three-quarter.png").is_some());
         assert!(project_file(&ctx, "renders/R1-02-front.png").is_some());
         assert!(project_file(&ctx, "renders/R1-02-evil.png").is_none());
+        assert!(project_file(&ctx, "showcase/R1-02-bokeh-blue-2.png").is_some());
+        assert!(project_file(&ctx, "showcase/R1-02-evil.png").is_none());
+        assert!(project_file(&ctx, "showcase/R1-02-studio.json").is_none());
         assert!(project_file(&ctx, "renders/..-front.png").is_none());
         assert!(project_file(&ctx, "events.jsonl").is_none());
         let p = project_file(&ctx, "renders/R2-03-side.png").unwrap();

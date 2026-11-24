@@ -115,6 +115,15 @@ pub fn run(root: &Path, project_id: &str, wanted: &[String]) -> Result<Value> {
                 &cdir.join(&f),
             )?;
         }
+        // Showcase images and their notes (scene, samples, how the stone is shown).
+        let sdir = ids::round_dir(&dir, r).join("showcase");
+        for f in crate::showcase::files_of(&dir, id) {
+            fsx::copy(&sdir.join(&f), &cdir.join("showcase").join(&f))?;
+            let meta = std::path::Path::new(&f).with_extension("json");
+            if sdir.join(&meta).is_file() {
+                fsx::copy(&sdir.join(&meta), &cdir.join("showcase").join(&meta))?;
+            }
+        }
         fsx::write_json(&cdir.join("concept.json"), &c)?;
         fsx::write_atomic(&cdir.join("design.md"), sheet(&c, &views).as_bytes())?;
     }

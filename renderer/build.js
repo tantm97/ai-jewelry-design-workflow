@@ -3,8 +3,9 @@
 import * as THREE from 'three';
 import catalog from './parts.json' with { type: 'json' };
 import { createMaterials, isMetal } from './materials.js';
-import { buildPart, FINDING_TYPES } from './parts.js';
+import { buildPart, FINDING_TYPES, STONE_TYPES } from './parts.js';
 import { arrange } from './layouts.js';
+import { checkConstruction } from './check.js';
 
 export { catalog };
 
@@ -42,11 +43,45 @@ export function buildModel(model, opts = {}) {
       if (typeof p.id !== 'string' || ids.has(p.id)) error(`part ${i + 1}: id must be a unique string`);
       ids.add(p.id);
     }
-    if (FINDING_TYPES.includes(p.type)) { findingParts.push(p); return; }
+    if (FINDING_TYPES.includes(p.type)) { findingParts.push({ ...p, index: i }); return; }
     const obj = buildPart(p, i, ctx);
     if (obj) setting.add(obj);
   });
   const arranged = arrange(layout, setting, findingParts, ctx);
   root.add(arranged.root);
-  return { root, errors, viewKind: arranged.view, stones: ctx.stones, layout };
+  root.updateMatrixWorld(true);
+  const pieces = [];
+  setting.children.forEach((o) => pieces.push({ label: o.userData.partLabel ?? 'part', object: o, stone: o.userData.stoneId !== undefined }));
+  arranged.root.children.forEach((o) => { if (o.userData.partLabel) pieces.push({ label: o.userData.partLabel, object: o }); });
+  const construction = opts.check === false ? [] : checkConstruction(pieces);
+  return { root, errors, construction, viewKind: arranged.view, stones: ctx.stones, layout, wrist: arranged.root.userData.wrist ?? null };
+}
+
+/**
+ * What a concept's stones are made of, for honest captions: the photo sources it uses and the
+ * presets that simulate a stone. Only stone parts count; a source of the project that the concept does
+ * not use is never named.
+ */
+export function stoneDisclosure(model) {
+  const photos = new Set();
+  const presets = new Set();
+  const parts = Array.isArray(model?.parts) ? model.parts : [];
+  for (const p of parts) {
+    if (!p || !STONE_TYPES.includes(p.type)) continue;
+    const m = p.material;
+    if (m && typeof m === 'object' && typeof m.photo === 'string') photos.add(m.photo);
+    else if (typeof m === 'string') presets.add(m);
+    else if (m === undefined && p.type !== 'faceted') presets.add('jade-apple-green');
+    else if (m === undefined) presets.add('diamond');
+  }
+  return { photos: [...photos], presets: [...presets] };
+}
+
+/** One-line caption note for a render. */
+export function captionNote(model) {
+  const { photos, presets } = stoneDisclosure(model);
+  const parts = [];
+  if (photos.length) parts.push(`stone from photo ${photos.join(', ')} · lighting and unseen sides reconstructed`);
+  if (presets.length) parts.push(`simulated stone (${presets.join(', ')}) · conceptual visualisation`);
+  return parts.length ? parts.join(' · ') : 'conceptual visualisation';
 }

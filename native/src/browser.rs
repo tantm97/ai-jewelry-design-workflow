@@ -126,3 +126,63 @@ pub fn screenshot(s: &Shot) -> Result<()> {
         _ => Err(JdwError::new("the browser wrote no screenshot")),
     }
 }
+
+/// Runs a page in headless mode in real time (no virtual time, no screenshot) until `done()` is
+/// true, the browser exits, or the deadline passes; the browser is always stopped before returning.
+/// Used by showcase renders, which draw progressively and deliver their image over loopback.
+pub fn run_until(
+    browser: &Path,
+    profile: &Path,
+    url: &str,
+    width: u32,
+    height: u32,
+    deadline: Duration,
+    done: &dyn Fn() -> bool,
+) -> Result<()> {
+    let mut child = Command::new(browser)
+        .args([
+            "--headless=new",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+            "--disable-sync",
+            "--mute-audio",
+            "--hide-scrollbars",
+            "--force-device-scale-factor=1",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows",
+        ])
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg(format!("--window-size={width},{height}"))
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| JdwError::new(format!("could not start {}: {e}", browser.display())))?;
+    let start = Instant::now();
+    let outcome = loop {
+        if done() {
+            break Ok(());
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                break Err(JdwError::new(
+                    "the browser exited before the image was delivered",
+                ))
+            }
+            Ok(None) if start.elapsed() > deadline => {
+                break Err(JdwError::new(format!(
+                    "the image was not delivered within {} s",
+                    deadline.as_secs()
+                )))
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(200)),
+            Err(e) => break Err(JdwError::new(format!("browser failed: {e}"))),
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    outcome
+}

@@ -15,6 +15,17 @@ pub struct Colour {
     pub share: f64,
 }
 
+/// A through-hole (a donut's centre): background seen through the stone.
+#[derive(Debug, Serialize, Clone, PartialEq)]
+pub struct Hole {
+    /// Centre in the original photo, pixels.
+    pub center: [f64; 2],
+    /// Diameter in the original photo, pixels.
+    pub diameter: f64,
+    /// Hole diameter / the stone's longer side.
+    pub ratio: f64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Cutout {
     #[serde(skip)]
@@ -31,6 +42,91 @@ pub struct Cutout {
     /// 0 to 1; below 0.6 the cut-out should be checked or the photo retaken.
     pub confidence: f64,
     pub notes: Vec<String>,
+    /// A through-hole kept transparent in the cut-out, when the stone has one.
+    pub hole: Option<Hole>,
+    /// The stone's box inside the cut-out image, as fractions [left, top, right, bottom], inset by one
+    /// working pixel so that a texture mapped to it never reaches the feathered edge.
+    pub uv_box: [f64; 4],
+}
+
+/// Finds a through-hole: an enclosed background region of `filled` that `mask` leaves out, near the
+/// stone's centre, round, and at least 0.5 % of the stone's area. Light or dark marks inside the stone
+/// do not qualify unless they are round, central background-coloured regions. Returns the hole pixels,
+/// their centre and the equivalent diameter (working pixels).
+fn find_hole(mask: &Mask, filled: &Mask) -> Option<(Vec<usize>, [f64; 2], f64)> {
+    let (w, h) = (mask.w, mask.h);
+    let (mut sx, mut sy, mut n) = (0.0, 0.0, 0.0);
+    let (mut x0, mut x1) = (w, 0);
+    for (i, _) in filled.px.iter().enumerate().filter(|(_, v)| **v) {
+        let (x, y) = (i % w, i / w);
+        sx += x as f64;
+        sy += y as f64;
+        n += 1.0;
+        x0 = x0.min(x);
+        x1 = x1.max(x);
+    }
+    if n == 0.0 {
+        return None;
+    }
+    let (cx, cy) = (sx / n, sy / n);
+    let size = (x1 - x0 + 1) as f64;
+    let mut seen = vec![false; w * h];
+    let mut best: Option<(Vec<usize>, [f64; 2], f64)> = None;
+    for start in 0..w * h {
+        if seen[start] || !filled.px[start] || mask.px[start] {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut stack = vec![start];
+        seen[start] = true;
+        while let Some(i) = stack.pop() {
+            comp.push(i);
+            let (x, y) = (i % w, i / w);
+            for j in [
+                (x > 0).then(|| i - 1),
+                (x + 1 < w).then(|| i + 1),
+                (y > 0).then(|| i - w),
+                (y + 1 < h).then(|| i + w),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !seen[j] && filled.px[j] && !mask.px[j] {
+                    seen[j] = true;
+                    stack.push(j);
+                }
+            }
+        }
+        let area = comp.len() as f64;
+        if area < n * 0.005 {
+            continue;
+        }
+        let (hx, hy) = (
+            comp.iter().map(|i| (i % w) as f64).sum::<f64>() / area,
+            comp.iter().map(|i| (i / w) as f64).sum::<f64>() / area,
+        );
+        if ((hx - cx).powi(2) + (hy - cy).powi(2)).sqrt() > size * 0.15 {
+            continue;
+        }
+        let rmax = comp
+            .iter()
+            .map(|i| (((i % w) as f64 - hx).powi(2) + ((i / w) as f64 - hy).powi(2)).sqrt())
+            .fold(0.0, f64::max)
+            + 0.5;
+        // Round: the region fills most of the circle that encloses it.
+        if area / (std::f64::consts::PI * rmax * rmax) < 0.6 {
+            continue;
+        }
+        if best
+            .as_ref()
+            .map(|b| b.0.len() < comp.len())
+            .unwrap_or(true)
+        {
+            let d = 2.0 * (area / std::f64::consts::PI).sqrt();
+            best = Some((comp, [hx, hy], d));
+        }
+    }
+    best
 }
 
 pub fn lab(p: Rgb<u8>) -> [f64; 3] {
@@ -69,6 +165,7 @@ fn median(v: &mut [f64]) -> f64 {
     v[v.len() / 2]
 }
 
+#[derive(Clone)]
 struct Mask {
     w: usize,
     h: usize,
@@ -380,8 +477,15 @@ pub fn cut_out(photo: &RgbImage) -> Cutout {
     };
     let opened = raw.filter(2, false).filter(2, true);
     let closed = opened.filter(3, true).filter(3, false);
-    let (mut mask, size, total, touches) = closed.largest();
+    let (open_mask, size, total, touches) = closed.largest();
+    let mut mask = open_mask.clone();
     mask.fill_holes();
+    let found_hole = find_hole(&open_mask, &mask);
+    if let Some((pixels, _, _)) = &found_hole {
+        for i in pixels {
+            mask.px[*i] = false;
+        }
+    }
 
     let mut notes = Vec::new();
     let (mut x0, mut y0, mut x1, mut y1) = (wu, hu, 0usize, 0usize);
@@ -409,6 +513,8 @@ pub fn cut_out(photo: &RgbImage) -> Cutout {
             coverage: 0.0,
             confidence: 0.0,
             notes,
+            hole: None,
+            uv_box: [0.0, 0.0, 1.0, 1.0],
         };
     }
     let mut confidence = border_bg * (size as f64 / total.max(1) as f64);
@@ -479,7 +585,17 @@ pub fn cut_out(photo: &RgbImage) -> Cutout {
             imageops::FilterType::Lanczos3,
         );
     }
+    let frac = |v: f64, origin: u32, size: u32| {
+        ((v * inv - f64::from(origin)) / f64::from(size) * 10_000.0).round() / 10_000.0
+    };
+    let uv_box = [
+        frac(x0 as f64 + 1.0, fx0, cw),
+        frac(y0 as f64 + 1.0, fy0, ch),
+        frac((x1 + 1) as f64 - 1.0, fx0, cw),
+        frac((y1 + 1) as f64 - 1.0, fy0, ch),
+    ];
     Cutout {
+        uv_box,
         image: cut,
         aspect: (bw as f64 / bh as f64 * 1000.0).round() / 1000.0,
         bbox: [
@@ -493,6 +609,14 @@ pub fn cut_out(photo: &RgbImage) -> Cutout {
         coverage: (coverage * 1000.0).round() / 1000.0,
         confidence: (confidence.clamp(0.0, 1.0) * 100.0).round() / 100.0,
         notes,
+        hole: found_hole.map(|(_, c, d)| Hole {
+            center: [
+                ((c[0] + 0.5) * inv * 10.0).round() / 10.0,
+                ((c[1] + 0.5) * inv * 10.0).round() / 10.0,
+            ],
+            diameter: (d * inv * 10.0).round() / 10.0,
+            ratio: (d / bw.max(bh) as f64 * 1000.0).round() / 1000.0,
+        }),
     }
 }
 
@@ -536,6 +660,72 @@ mod tests {
         let c = cut_out(&photo_with_ellipse([240, 240, 236], [40, 150, 70], true));
         let plain = cut_out(&photo_with_ellipse([240, 240, 236], [40, 150, 70], false));
         assert!(c.confidence < plain.confidence);
+    }
+
+    fn photo_with_donut(inclusion: Option<[u8; 3]>) -> RgbImage {
+        RgbImage::from_fn(400, 400, |x, y| {
+            let r = ((x as f64 - 200.0).powi(2) + (y as f64 - 200.0).powi(2)).sqrt();
+            let mark = ((x as f64 - 150.0).powi(2) + (y as f64 - 150.0).powi(2)).sqrt() < 14.0;
+            if r <= 40.0 && inclusion.is_none() {
+                Rgb([250, 250, 250])
+            } else if r <= 150.0 {
+                match inclusion {
+                    Some(c) if mark || r <= 40.0 => Rgb(c),
+                    _ => Rgb([30, 140, 70]),
+                }
+            } else {
+                Rgb([250, 250, 250])
+            }
+        })
+    }
+
+    #[test]
+    fn a_donut_keeps_its_hole() {
+        let photo = photo_with_donut(None);
+        let c = cut_out(&photo);
+        let hole = c.hole.clone().expect("hole found");
+        assert!(
+            (hole.center[0] - 200.0).abs() < 3.0 && (hole.center[1] - 200.0).abs() < 3.0,
+            "{hole:?}"
+        );
+        assert!((hole.diameter - 80.0).abs() < 6.0, "{hole:?}");
+        assert!((hole.ratio - 80.0 / 300.0).abs() < 0.03, "{hole:?}");
+        // The stone's box inside the cut-out: just inside the 2 px padding on every side.
+        let (w, h) = c.image.dimensions();
+        let [l, t, r, b] = c.uv_box;
+        assert!(l > 2.0 / w as f64 && l < 4.0 / w as f64, "{:?}", c.uv_box);
+        assert!(t > 2.0 / h as f64 && t < 4.0 / h as f64, "{:?}", c.uv_box);
+        assert!(
+            r < 1.0 - 2.0 / w as f64 && r > 1.0 - 4.5 / w as f64,
+            "{:?}",
+            c.uv_box
+        );
+        assert!(
+            b < 1.0 - 2.0 / h as f64 && b > 1.0 - 4.5 / h as f64,
+            "{:?}",
+            c.uv_box
+        );
+        // The hole is transparent; every opaque pixel is the photo's own.
+        // The photo is small (scale 1): the cut-out starts 2 px before the stone's box.
+        let (ox, oy) = (c.bbox[0] - 2, c.bbox[1] - 2);
+        assert_eq!(
+            c.image.get_pixel(200 - ox, 200 - oy)[3],
+            0,
+            "centre of the hole is transparent"
+        );
+        for (x, y, p) in c.image.enumerate_pixels() {
+            if p[3] == 255 {
+                let src = photo.get_pixel(x + ox, y + oy);
+                assert_eq!([p[0], p[1], p[2]], [src[0], src[1], src[2]]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_dark_inclusion_is_not_a_hole() {
+        // Dark green mark off centre, and a dark-green centre: neither is background.
+        let c = cut_out(&photo_with_donut(Some([10, 60, 30])));
+        assert!(c.hole.is_none(), "{:?}", c.hole);
     }
 
     #[test]

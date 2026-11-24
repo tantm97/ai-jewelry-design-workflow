@@ -1,0 +1,45 @@
+{
+  "name": "Donut on a Fine Gold Chain",
+  "category": "necklace",
+  "style": "minimal, traditional",
+  "materials": [
+    "18K yellow gold",
+    "jadeite donut"
+  ],
+  "stone_shapes": [
+    "donut"
+  ],
+  "rationale": "The peace buckle hangs on a fine cable chain threaded through its hole; nothing is drilled, glued or clamped, and the whole face shows.",
+  "features": [
+    "chain through the hole",
+    "no bail"
+  ],
+  "complexity": "low",
+  "manufacturing": [
+    "The chain's clasp end passes through the hole; the stone slides freely."
+  ],
+  "limitations": [
+    "The clasp is outside the frame."
+  ],
+  "preservation": "creative",
+  "parents": [],
+  "model": {
+    "layout": "necklace",
+    "metal": "gold-18k-yellow",
+    "parts": [
+      {
+        "id": "buckle",
+        "type": "donut",
+        "outer": 25,
+        "inner": 7,
+        "thickness": 5,
+        "material": "jade-imperial-green"
+      },
+      {
+        "type": "chain-through",
+        "link": 1.2
+      }
+    ]
+  },
+  "id": "donut-gold-chain"
+}

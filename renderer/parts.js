@@ -110,7 +110,7 @@ builders.cabochon = (part, r, ctx) => {
   const height = r.num('height', src?.height_mm ?? Math.min(length, width) * 0.4, 0.3, 100);
   const pts = outline(shape === 'round' ? 'oval' : shape, shape === 'round' ? width : width, shape === 'round' ? width : length, 128, src?.outline);
   const g = domeGeometry(pts, height, height * 0.08);
-  planarUV(g, bounds2(pts));
+  planarUV(g, bounds2(pts), src?.uv_box);
   const m = mesh(g, ctx.material(part.material, 'jade-apple-green'));
   return registerStone(ctx, part, m, { outline: pts, width, length: shape === 'round' ? width : length, back: -height * 0.08, girdle: 0, top: height, kind: 'cabochon' });
 };
@@ -124,23 +124,66 @@ builders.plaque = (part, r, ctx) => {
   const inner = offset(pts, -corner);
   const g = new THREE.ExtrudeGeometry(shapeOf(inner), { depth: Math.max(0.01, thickness - 2 * corner), bevelEnabled: corner > 0, bevelThickness: corner, bevelSize: corner, bevelSegments: 8, curveSegments: 48 });
   g.translate(0, 0, corner);
-  planarUV(g, bounds2(pts));
+  planarUV(g, bounds2(pts), src?.uv_box);
   const m = mesh(g, ctx.material(part.material, 'jade-apple-green'));
   return registerStone(ctx, part, m, { outline: pts, width, length, back: 0, girdle: thickness / 2, top: thickness, kind: 'plaque' });
 };
 
+/**
+ * Splits a non-indexed geometry in two: triangles facing the viewer (the photographed side, including
+ * the gently rounded front edge) and everything else. Separate meshes rather than material groups, so
+ * every renderer (raster or path traced) keeps the photo on the face only.
+ */
+function splitByFacing(g) {
+  const pos = g.attributes.position;
+  const keep = { front: [], rest: [] };
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+  const n = new THREE.Vector3();
+  for (let i = 0; i + 2 < pos.count; i += 3) {
+    a.fromBufferAttribute(pos, i); b.fromBufferAttribute(pos, i + 1); c.fromBufferAttribute(pos, i + 2);
+    n.subVectors(c, b).cross(new THREE.Vector3().subVectors(a, b)).normalize();
+    // Steep faces would stretch the photo's outermost ring (edge glare, background fringe).
+    (n.z > 0.55 ? keep.front : keep.rest).push(i, i + 1, i + 2);
+  }
+  const part = (list) => {
+    const out = new THREE.BufferGeometry();
+    for (const [name, attr] of Object.entries(g.attributes)) {
+      const arr = new attr.array.constructor(list.length * attr.itemSize);
+      list.forEach((v, k) => { for (let d = 0; d < attr.itemSize; d++) arr[k * attr.itemSize + d] = attr.array[v * attr.itemSize + d]; });
+      out.setAttribute(name, new THREE.BufferAttribute(arr, attr.itemSize, attr.normalized));
+    }
+    return out;
+  };
+  return { front: part(keep.front), rest: part(keep.rest) };
+}
+
 builders.donut = (part, r, ctx) => {
-  const outer = r.num('outer', 30, 2, 300);
-  const inner = r.num('inner', outer * 0.36, 0.5, outer * 0.9);
+  const photo = part.material && typeof part.material === 'object' ? part.material.photo : null;
+  const src = photo && Object.hasOwn(ctx.sources, photo) ? ctx.sources[photo] : null;
+  const outer = r.num('outer', src?.length_mm ?? 30, 2, 300);
+  const inner = r.num('inner', src?.hole_ratio ? outer * src.hole_ratio : outer * 0.36, 0.5, outer * 0.9);
   const thickness = r.num('thickness', 6, 0.5, 60);
   const round = Math.min(thickness * 0.4, (outer - inner) / 4);
   const pts = outline('round', outer, outer, 160);
   const hole = outline('round', inner, inner, 96);
   const g = new THREE.ExtrudeGeometry(shapeOf(offset(pts, -round), offset(hole, round)), { depth: Math.max(0.01, thickness - 2 * round), bevelEnabled: true, bevelThickness: round, bevelSize: round, bevelSegments: 10, curveSegments: 64 });
   g.translate(0, 0, round);
-  planarUV(g, bounds2(pts));
-  const m = mesh(g, ctx.material(part.material, 'jade-apple-green'));
-  return registerStone(ctx, part, m, { outline: pts, width: outer, length: outer, back: 0, girdle: thickness / 2, top: thickness, kind: 'donut', hole: inner });
+  planarUV(g, bounds2(pts), src?.uv_box);
+  // A photo donut shows the photo on its faces; the sides (never photographed) take the stone's
+  // average colour instead of stretched edge pixels.
+  const fill = src?.colour ?? '#5f8f6a';
+  let m;
+  if (src) {
+    const { front, rest } = splitByFacing(g);
+    m = new THREE.Group();
+    m.add(mesh(front, ctx.material({ photo, fill })), mesh(rest, ctx.material({ color: fill, kind: 'stone' })));
+  } else {
+    m = mesh(g, ctx.material(part.material, 'jade-apple-green'));
+  }
+  return registerStone(ctx, part, m, {
+    outline: pts, width: outer, length: outer, back: 0, girdle: thickness / 2, top: thickness, kind: 'donut',
+    hole: { axis: 'z', radius: inner / 2, outer: outer / 2, depth: thickness, z0: 0, round },
+  });
 };
 
 builders.bead = (part, r, ctx) => {
@@ -149,7 +192,12 @@ builders.bead = (part, r, ctx) => {
   const pts = outline('round', d, d, 96);
   planarUV(g, bounds2(pts));
   const m = mesh(g, ctx.material(part.material, 'jade-apple-green'));
-  return registerStone(ctx, part, m, { outline: pts, width: d, length: d, back: -d / 2, girdle: 0, top: d / 2, kind: 'bead' });
+  // Beads are drilled through along X (side to side).
+  const hd = r.num('hole', Math.min(1.2, d * 0.14), 0.3, d * 0.6);
+  return registerStone(ctx, part, m, {
+    outline: pts, width: d, length: d, back: -d / 2, girdle: 0, top: d / 2, kind: 'bead',
+    hole: { axis: 'x', radius: hd / 2, outer: d / 2, depth: d, z0: -d / 2, round: 0 },
+  });
 };
 
 builders.faceted = (part, r, ctx) => {
@@ -337,6 +385,16 @@ function placeOrnament(part, r, ctx, label, obj, defaultOffset = 0, onGirdle = f
     holder.add(g);
     const rot = r.vec('rotation');
     if (rot) obj.rotation.set(rot.x * DEG, rot.y * DEG, rot.z * DEG);
+    // Centre the ornament across the normal: its own middle sits on the clock angle.
+    g.updateMatrixWorld(true);
+    const inG = new THREE.Box3();
+    obj.updateMatrixWorld(true);
+    obj.traverse((o) => {
+      if (!o.isMesh) return;
+      o.geometry.computeBoundingBox();
+      inG.union(o.geometry.boundingBox.clone().applyMatrix4(new THREE.Matrix4().copy(g.matrixWorld).invert().multiply(o.matrixWorld)));
+    });
+    if (!inG.isEmpty()) obj.position.y -= (inG.min.y + inG.max.y) / 2;
     return holder;
   }
   applyTransform(g, r);
@@ -470,7 +528,8 @@ builders['accent-row'] = (part, r, ctx, label) => {
 };
 
 export const STONE_TYPES = ['cabochon', 'plaque', 'donut', 'bead', 'faceted'];
-export const FINDING_TYPES = ['bail', 'jump-ring', 'chain', 'cord', 'ring-shank', 'bangle-band', 'bracelet-chain', 'earring-hook', 'stud-post', 'brooch-pin', 'hair-stick'];
+export const THREAD_TYPES = ['chain-through', 'cord-loop', 'bracelet-thread', 'braided-band', 'chain-band'];
+export const FINDING_TYPES = ['bail', 'jump-ring', 'chain', 'cord', 'ring-shank', 'bangle-band', 'bracelet-chain', 'earring-hook', 'stud-post', 'brooch-pin', 'hair-stick', ...THREAD_TYPES];
 
 /** Build one non-finding part; returns the object or null. */
 export function buildPart(part, index, ctx) {
@@ -483,5 +542,6 @@ export function buildPart(part, index, ctx) {
   const r = reader(part, label, ctx.error);
   const obj = build(part, r, ctx, label);
   if (obj && STONE_TYPES.includes(part.type)) applyTransform(obj, r);
+  if (obj) obj.userData.partLabel = label;
   return obj;
 }

@@ -13,6 +13,7 @@ mod project;
 mod render;
 mod segment;
 mod server;
+mod showcase;
 mod sources;
 
 use clap::{Args, Parser, Subcommand};
@@ -52,6 +53,19 @@ enum Cmd {
     Concept(ConceptCmd),
     /// Render concepts to PNG with a local Chrome, Edge or Chromium.
     Render(RenderArgs),
+    /// Path-traced product image of a concept in a scene (studio, bokeh-blue, bokeh-warm, suede,
+    /// wrist). About 2 minutes per image at 1200 px; never overwrites an earlier image.
+    Showcase {
+        project: String,
+        #[arg(long)]
+        concept: String,
+        #[arg(long = "scene")]
+        scenes: Vec<String>,
+        #[arg(long, default_value_t = 1200)]
+        size: u32,
+        #[arg(long, default_value_t = 256)]
+        samples: u32,
+    },
     /// Validate and render draft concept files without adding them (for review before adding).
     Preview {
         project: String,
@@ -298,6 +312,22 @@ fn run(cli: Cli) -> Result<()> {
             )?;
             print(&v);
         }
+        Cmd::Showcase {
+            project: id,
+            concept,
+            scenes,
+            size,
+            samples,
+        } => print(&showcase::run(
+            &root,
+            &id,
+            &showcase::Request {
+                concept: &concept,
+                scenes: &scenes,
+                size,
+                samples,
+            },
+        )?),
         Cmd::Preview {
             project: id,
             files,
@@ -315,6 +345,7 @@ fn run(cli: Cli) -> Result<()> {
                 project_id: id,
                 drafts: Vec::new(),
                 reports: Mutex::new(Default::default()),
+                showcase: Mutex::new(Default::default()),
             });
             let running =
                 server::start(Arc::clone(&ctx), port).or_else(|_| server::start(ctx, 0))?;

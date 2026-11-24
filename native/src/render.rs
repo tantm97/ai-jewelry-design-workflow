@@ -64,6 +64,7 @@ pub fn run(root: &Path, project_id: &str, req: &Request) -> Result<Value> {
         project_id: project_id.to_string(),
         drafts: Vec::new(),
         reports: Mutex::new(HashMap::new()),
+        showcase: Mutex::new(HashMap::new()),
     });
     let running = server::start(Arc::clone(&ctx), 0)?;
     let profile = std::env::temp_dir().join(format!("jdw-browser-{}", std::process::id()));
@@ -129,12 +130,16 @@ struct Job<'a> {
     key: String,
 }
 
-/// One screenshot (two attempts), saved atomically, with the page's own error report.
+/// One screenshot, saved atomically, with the page's own error report. A shot is retried once when
+/// the browser fails or when the page never reported that it finished drawing (a blank capture).
 fn shoot(j: &Job) -> Value {
     let t0 = Instant::now();
-    let mut outcome = Err(JdwError::new("not run"));
-    for _ in 0..2 {
-        outcome = browser::screenshot(&browser::Shot {
+    let mut last: Value = json!({ "error": "not run" });
+    for attempt in 0..2 {
+        if let Ok(mut m) = j.ctx.reports.lock() {
+            m.remove(&j.key);
+        }
+        let outcome = browser::screenshot(&browser::Shot {
             browser: j.browser,
             profile: j.profile,
             url: j.url,
@@ -143,37 +148,48 @@ fn shoot(j: &Job) -> Value {
             height: j.size,
             deadline: Duration::from_secs(60),
         });
-        if outcome.is_ok() {
-            break;
+        if let Err(e) = outcome {
+            let _ = std::fs::remove_file(j.tmp);
+            last = json!({ "error": e.to_string() });
+            continue;
         }
-    }
-    let saved = outcome.and_then(|_| {
-        std::fs::rename(j.tmp, j.file)
-            .map_err(|e| JdwError::new(format!("could not save {}: {e}", j.file.display())))
-    });
-    if let Err(e) = saved {
-        let _ = std::fs::remove_file(j.tmp);
-        return json!({ "error": e.to_string() });
-    }
-    // The page posts its own errors; give a late report a moment.
-    let wait = Instant::now();
-    let report = loop {
-        let r = j
-            .ctx
-            .reports
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&j.key).cloned());
-        if r.is_some() || wait.elapsed() > Duration::from_millis(1500) {
-            break r;
+        // The page posts its own report when it has drawn; give a late report a moment.
+        let wait = Instant::now();
+        let report = loop {
+            let r = j
+                .ctx
+                .reports
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&j.key).cloned());
+            if r.is_some() || wait.elapsed() > Duration::from_millis(1500) {
+                break r;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        if report.is_none() && attempt == 0 {
+            let _ = std::fs::remove_file(j.tmp);
+            continue;
         }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    json!({
-        "file": j.file,
-        "ms": t0.elapsed().as_millis() as u64,
-        "spec_errors": report.unwrap_or(json!("not reported: check the image for an error banner")),
-    })
+        if let Err(e) = std::fs::rename(j.tmp, j.file) {
+            let _ = std::fs::remove_file(j.tmp);
+            return json!({ "error": format!("could not save {}: {e}", j.file.display()) });
+        }
+        return match report {
+            Some(r) => json!({
+                "file": j.file,
+                "ms": t0.elapsed().as_millis() as u64,
+                "spec_errors": r["errors"],
+                "construction": r["construction"],
+            }),
+            None => json!({
+                "file": j.file,
+                "ms": t0.elapsed().as_millis() as u64,
+                "spec_errors": "not reported: the page did not finish; check the image",
+            }),
+        };
+    }
+    last
 }
 
 /// Validates draft files and renders them to <project>/drafts/previews/ without adding them.
@@ -226,6 +242,7 @@ pub fn preview(
         project_id: project_id.to_string(),
         drafts: drafts.iter().map(|(_, v)| v.clone()).collect(),
         reports: Mutex::new(HashMap::new()),
+        showcase: Mutex::new(HashMap::new()),
     });
     let running = server::start(Arc::clone(&ctx), 0)?;
     let profile = std::env::temp_dir().join(format!("jdw-browser-{}", std::process::id()));
@@ -263,6 +280,13 @@ pub fn preview(
             });
             r["draft"] = json!(stem);
             r["view"] = json!(view);
+            if let Some(list) = r["construction"].as_array() {
+                let problems: Vec<String> = list
+                    .iter()
+                    .filter_map(|e| e.as_str().map(str::to_string))
+                    .collect();
+                crate::concepts::record_check(&dir, &drafts[i].1, &problems)?;
+            }
             results.push(r);
         }
     }

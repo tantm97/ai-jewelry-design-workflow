@@ -37,10 +37,22 @@ Just talk to Claude:
 
 > I like 02 and 05. Use the mounting from 02 and the petals from 05, six new concepts.
 
+> Make necklaces and bracelets with this jade donut, then product photos of the ones I pick.
+
 Claude asks once whether you prefer English or Tiếng Việt, plans six concepts by default
 (4, 8, 12 or any number on request), renders them, has them reviewed, and opens the gallery. In the
 gallery: open a design, rotate it in 3D, compare up to four, select, approve, reject, comment, then
 **Send to Claude** and type anything in Claude Code: your feedback arrives with your message.
+
+Every concept is a complete piece (chain, cord or band included) whose parts all touch: a part that
+would float is caught before you see it. A stone with a hole (donut, bi, bead) is threaded: a chain
+through the hole, a cord in a lark's head with wrapped knots, or a bracelet cord or wire to gold
+spacer beads.
+
+**Showcase images.** For the designs you pick, Claude can make path-traced product photos on your
+machine: studio, blue or warm bokeh, suede surface, or on a wrist (bracelets). About 2 minutes per
+image at 1200 px on an Apple M1 Pro; they appear in the gallery and in the export. Your stone's face
+keeps the photo's own pixels.
 
 Tips for stone photos: plain, evenly lit background; the whole stone in frame with some margin;
 straight from the front; give its size (for example "22 x 17 x 7 mm") if you know it.
@@ -51,7 +63,9 @@ Renders are conceptual visualisations, not CAD models or manufacturing drawings.
 indicative. Nothing here judges a stone's authenticity, treatment or quality; ask a gem laboratory.
 The parts library covers stones, bezels, prongs, halos, frames, wire wraps, petals, leaves, clouds,
 scrolls, granulation, accent stones, bails, chains, cords, ring shanks, bangles, earring hooks,
-brooch pins and hair sticks; intricate carving and figurative work are approximated.
+brooch pins, hair sticks, and threads through a stone's hole (chain, lark's head cord, bracelet
+cord or wire with spacer beads, braided and chain bands); intricate carving and figurative work are
+approximated.
 
 ## Projects on disk
 
@@ -61,6 +75,7 @@ jewelry-projects/<project>/
   sources/                        your original images (unchanged) and stone cut-outs
   rounds/<n>/concepts/            one JSON per concept (never overwritten)
   rounds/<n>/renders/             PNG renders
+  rounds/<n>/showcase/            product images (PNG + a JSON note each, never overwritten)
   rounds/<n>/feedback/            what you sent from the gallery
   exports/<time>/                 design packages
 ```

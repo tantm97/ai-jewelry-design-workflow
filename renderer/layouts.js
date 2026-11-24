@@ -2,7 +2,10 @@
 // cord, ring shank, bangle, bracelet, earring hook, stud post, brooch pin, hair stick.
 import * as THREE from 'three';
 import { tube, bandGeometry } from './geometry.js';
-import { reader } from './parts.js';
+import { reader, THREAD_TYPES } from './parts.js';
+import { holeOf, chainThrough, cordLoop, braceletThread, bandPath, braidedBand, chainLinks, chainRadius } from './threads.js';
+import { minDistance } from './check.js';
+import { metalNames } from './materials.js';
 
 const DEFAULT_FINDINGS = {
   pendant: ['bail'],
@@ -47,12 +50,12 @@ function mesh(geometry, material) {
   return m;
 }
 
-/** Catenary-like path from the bail top out of the frame, on one side. */
+/** Catenary-like path from the hang point (through the bail) out of the frame, on one side. */
 function strandPath(top, spread, side) {
   const pts = [];
   for (let i = 0; i <= 24; i++) {
     const u = i / 24;
-    pts.push(new THREE.Vector3(side * (spread * 0.12 + u * u * spread), top.y + u * spread * 1.4, top.z - u * 2));
+    pts.push(new THREE.Vector3(side * (u * spread * 0.3 + u * u * spread * 0.85), top.y + u * spread * 1.4, top.z - u * 2));
   }
   return pts;
 }
@@ -63,7 +66,8 @@ function links(path, link, material, style) {
   const len = curve.getLength();
   const count = Math.min(220, Math.floor(len / (link * 0.8)));
   const thick = Math.max(0.15, link * (style === 'box' ? 0.14 : 0.12));
-  const geo = style === 'box' ? new THREE.BoxGeometry(link * 0.9, link * 0.9, link * 0.9) : new THREE.TorusGeometry(link * 0.45, thick, 8, 18);
+  // Box links are hollow square rings with a square wire section; cable and rope links are round.
+  const geo = style === 'box' ? new THREE.TorusGeometry(link * 0.5, thick, 4, 4).rotateZ(Math.PI / 4) : new THREE.TorusGeometry(link * 0.45, thick, 8, 18);
   for (let i = 0; i < count; i++) {
     const t = i / count;
     const p = curve.getPointAt(t);
@@ -80,13 +84,35 @@ function links(path, link, material, style) {
 
 const findings = {};
 
+/**
+ * Where a top finding (bail, jump ring, hook) attaches: the highest surface point of the piece on its
+ * vertical axis (x = 0), found by casting rays straight down at several depths. Falls back to the top of
+ * the bounding box when nothing is on the axis.
+ */
+function topAnchor(setting, box) {
+  const ray = new THREE.Raycaster();
+  let best = null;
+  const meshes = [];
+  setting.updateMatrixWorld(true);
+  setting.traverse((o) => { if (o.isMesh) meshes.push(o); });
+  for (let i = 0; i <= 8; i++) {
+    const z = box.min.z + ((box.max.z - box.min.z) * i) / 8;
+    ray.set(new THREE.Vector3(0, box.max.y + 5, z), new THREE.Vector3(0, -1, 0));
+    const hit = ray.intersectObjects(meshes, false)[0];
+    if (hit && (!best || hit.point.y > best.y)) best = hit.point.clone();
+  }
+  return best ?? new THREE.Vector3(0, box.max.y, (box.max.z + box.min.z) / 2);
+}
+
 findings.bail = (r, ctx, box, out) => {
   const style = r.str('style', 'loop', ['loop', 'tube', 'v']);
   const size = r.num('size', Math.max(3, (box.max.x - box.min.x) * 0.18), 1, 30);
   const mat = ctx.material(r.part.material, ctx.metal);
   const t = Math.max(0.5, size * 0.16);
-  const zc = (box.max.z + box.min.z) / 2;
-  const topY = box.max.y;
+  const anchor = out.anchor;
+  const zc = anchor.z;
+  // Sink the bail's foot slightly into the part it hangs from so the two are joined.
+  const topY = anchor.y - Math.min(0.3, t * 0.3);
   const g = new THREE.Group();
   if (style === 'tube') {
     const tb = mesh(new THREE.CylinderGeometry(size * 0.38, size * 0.38, size * 1.1, 32, 1, true), mat);
@@ -116,10 +142,11 @@ findings.bail = (r, ctx, box, out) => {
 findings['jump-ring'] = (r, ctx, box, out) => {
   const size = r.num('size', 4, 1, 20);
   const t = r.num('thickness', 0.7, 0.2, 3);
-  const zc = (box.max.z + box.min.z) / 2;
+  const zc = out.anchor.z;
+  const top = out.anchor.y;
   const ring = mesh(new THREE.TorusGeometry(size / 2, t / 2, 12, 40), ctx.material(r.part.material, ctx.metal));
-  ring.position.set(0, box.max.y + size / 2 - t, zc);
-  out.hang = new THREE.Vector3(0, box.max.y + size - t, zc);
+  ring.position.set(0, top + size / 2 - t, zc);
+  out.hang = new THREE.Vector3(0, top + size - t, zc);
   return ring;
 };
 
@@ -201,8 +228,8 @@ findings['bracelet-chain'] = (r, ctx, box, out) => {
 
 findings['earring-hook'] = (r, ctx, box, out) => {
   const size = r.num('size', 14, 5, 40);
-  const zc = (box.max.z + box.min.z) / 2;
-  const y = box.max.y;
+  const zc = out.anchor.z;
+  const y = out.anchor.y;
   // A small ring joins the hook to the top of the piece.
   const join = 1.4;
   const pts = [
@@ -272,8 +299,11 @@ export function arrange(layout, setting, findingParts, ctx) {
   const root = new THREE.Group();
   const isBand = ['ring', 'bangle', 'bracelet'].includes(layout);
   const wanted = new Map();
-  (DEFAULT_FINDINGS[layout] ?? []).forEach((type) => wanted.set(type, { type }));
+  const threads = findingParts.filter((p) => THREAD_TYPES.includes(p.type));
+  // A thread through the stone replaces the layout's default bail, chain or bracelet chain.
+  if (!threads.length) (DEFAULT_FINDINGS[layout] ?? []).forEach((type) => wanted.set(type, { type }));
   findingParts.forEach((p) => wanted.set(p.type, p));
+  if (threads.length) return arrangeThreaded(layout, setting, [...wanted.values()], ctx, root);
   // Bail and jump ring first: chains and cords hang from them.
   const order = [...wanted.values()].sort((a, b) => ['bail', 'jump-ring'].includes(b.type) - ['bail', 'jump-ring'].includes(a.type));
 
@@ -286,9 +316,13 @@ export function arrange(layout, setting, findingParts, ctx) {
     const bandPart = order.find((p) => ['ring-shank', 'bangle-band', 'bracelet-chain'].includes(p.type));
     const others = order.filter((p) => p !== bandPart);
     if (bandPart) {
-      const r = reader(bandPart, `finding ${bandPart.type}`, ctx.error);
+      const label = bandPart.index === undefined ? `${bandPart.type} (added by the ${layout} layout)` : `part ${bandPart.index + 1} (${bandPart.type})`;
+      const r = reader(bandPart, label, ctx.error);
       r.part = bandPart;
-      root.add(findings[bandPart.type](r, ctx, new THREE.Box3(), out));
+      const obj = findings[bandPart.type](r, ctx, new THREE.Box3(), out);
+      obj.userData.partLabel = label;
+      root.add(obj);
+      out.band = obj;
     }
     // Stone faces +Y on top of the band, its length along the finger (X) unless east-west.
     const box = new THREE.Box3().setFromObject(setting);
@@ -296,20 +330,146 @@ export function arrange(layout, setting, findingParts, ctx) {
     // Order YXZ applies X first (face +Z turns to +Y), then Y (length turns along X).
     pivot.rotation.set(-Math.PI / 2, eastWest ? 0 : Math.PI / 2, 0, 'YXZ');
     pivot.position.y = (out.bandTop ?? 0) - 0.35 - (setting.children.length && !box.isEmpty() ? box.min.z : 0);
+    // Settle the setting onto the band: a split or curved band can leave the basket in the air.
+    if (out.band && setting.children.length) {
+      for (let i = 0; i < 4; i++) {
+        root.updateMatrixWorld(true);
+        const d = minDistance(setting, out.band, 6);
+        if (!(d > 0.05) || !Number.isFinite(d)) break;
+        pivot.position.y -= d + 0.03;
+      }
+    }
     others.forEach((p) => ctx.error(`finding ${p.type}: not used with layout ${layout}`));
     return { root, view: 'band' };
   }
 
   const box = new THREE.Box3().setFromObject(setting);
   if (box.isEmpty()) box.set(new THREE.Vector3(-5, -5, -1), new THREE.Vector3(5, 5, 1));
+  out.anchor = topAnchor(setting, box);
   for (const p of order) {
     if (!Object.hasOwn(findings, p.type) || ['ring-shank', 'bangle-band', 'bracelet-chain'].includes(p.type)) {
       ctx.error(`finding ${p.type}: not used with layout ${layout}`);
       continue;
     }
-    const r = reader(p, `finding ${p.type}`, ctx.error);
+    const label = p.index === undefined ? `${p.type} (added by the ${layout} layout)` : `part ${p.index + 1} (${p.type})`;
+    const r = reader(p, label, ctx.error);
     r.part = p;
-    root.add(findings[p.type](r, ctx, box, out));
+    const obj = findings[p.type](r, ctx, box, out);
+    obj.userData.partLabel = label;
+    root.add(obj);
   }
   return { root, view: 'hanging' };
+}
+
+const label = (p, layout) => (p.index === undefined ? `${p.type} (added by the ${layout} layout)` : `part ${p.index + 1} (${p.type})`);
+
+/** The stone a thread goes through: `around`, else the first stone with a hole. */
+function threadStone(p, ctx, lbl) {
+  const stone = p.around !== undefined ? ctx.stones.get(p.around) : ([...ctx.stones.values()].find((s) => holeOf(s)) ?? [...ctx.stones.values()][0]);
+  if (!stone) { ctx.error(`${lbl}: around must name a stone defined earlier`); return null; }
+  if (!holeOf(stone)) { ctx.error(`${lbl}: ${p.type} needs a stone with a hole (donut, bead, or a photo stone with a hole)`); return null; }
+  return stone;
+}
+
+/** Wrist half-width and half-height (mm) for a band of equivalent inner diameter `inner`. */
+export function wristOf(inner) {
+  return { a: (inner / 2) * 1.12, b: (inner / 2) * 0.86 };
+}
+
+function arrangeThreaded(layout, setting, parts, ctx, root) {
+  const pivot = new THREE.Group();
+  pivot.add(setting);
+  root.add(pivot);
+  const hanging = ['pendant', 'necklace', 'charm'].includes(layout);
+  const forLayout = {
+    'chain-through': hanging, 'cord-loop': hanging,
+    'bracelet-thread': layout === 'bracelet', 'braided-band': layout === 'bracelet', 'chain-band': layout === 'bracelet',
+  };
+  const usable = [];
+  for (const p of parts) {
+    const lbl = label(p, layout);
+    if (!THREAD_TYPES.includes(p.type) || !forLayout[p.type]) {
+      ctx.error(`${lbl}: not used with layout ${layout} together with a thread through the stone`);
+      continue;
+    }
+    usable.push(p);
+  }
+  const add = (obj, lbl) => { obj.userData.partLabel = lbl; root.add(obj); };
+
+  if (hanging) {
+    for (const p of usable) {
+      const lbl = label(p, layout);
+      const r = reader(p, lbl, ctx.error);
+      const stone = threadStone(p, ctx, lbl);
+      if (!stone) continue;
+      if (p.type === 'chain-through') {
+        const opts = { style: r.str('style', 'cable', ['cable', 'rope', 'box']), link: r.num('link', 1.2, 0.4, 8), side: r.str('side', 'front', ['front', 'back']) };
+        add(chainThrough(stone, opts, ctx.material(p.material, ctx.metal)), lbl);
+      } else {
+        const color = r.str('color', 'black', ['red', 'black', 'brown', 'gold', 'green', 'white']);
+        const opts = { thickness: r.num('thickness', 1.5, 0.4, 5), wraps: r.int('wraps', 2, 0, 4) };
+        add(cordLoop(stone, opts, ctx.material(`cord-${color}`)), lbl);
+      }
+    }
+    return { root, view: 'hanging' };
+  }
+
+  // Bracelet: the stone lies face up on the back of the wrist; the thread runs round the wrist.
+  const thread = usable.find((p) => p.type === 'bracelet-thread');
+  const bandPart = usable.find((p) => p.type === 'braided-band' || p.type === 'chain-band') ?? { type: 'chain-band' };
+  if (!thread) {
+    ctx.error(`${label(bandPart, layout)}: a bracelet band around a stone needs a bracelet-thread through the stone`);
+    return { root, view: 'band' };
+  }
+  const tl = label(thread, layout);
+  const tr = reader(thread, tl, ctx.error);
+  const stone = threadStone(thread, ctx, tl);
+  if (!stone) return { root, view: 'band' };
+  const bl = label(bandPart, layout);
+  const br = reader(bandPart, bl, ctx.error);
+  const inner = br.num('inner', 56, 40, 80);
+  const { a, b } = wristOf(inner);
+  const eastWest = ctx.orientation === 'east-west';
+  pivot.rotation.set(-Math.PI / 2, eastWest ? 0 : Math.PI / 2, 0, 'YXZ');
+  root.updateMatrixWorld(true);
+  const sbox = new THREE.Box3().setFromObject(stone.object);
+  pivot.position.y = b + 0.3 - sbox.min.y;
+
+  const tmat = tr.str('material', 'cord-red', ['cord-red', 'cord-black', 'cord-brown', 'cord-gold', 'cord-green', 'cord-white', ...metalNames()]);
+  const isWire = !tmat.startsWith('cord-');
+  const opts = { thickness: tr.num('thickness', isWire ? 0.6 : 0.8, 0.2, 3) };
+  const bead = thread.bead;
+  if (bead !== undefined) {
+    if (!bead || typeof bead !== 'object') ctx.error(`${tl}: bead must be { "size": mm, "material": name }`);
+    else {
+      const bdr = reader(bead, `${tl} bead`, ctx.error);
+      opts.bead = { size: bdr.num('size', 3.5, 1, 12) };
+      opts.beadMaterial = bead.material ?? ctx.metal;
+    }
+  }
+  const built = braceletThread(stone, opts, ctx.material(tmat, ctx.metal), ctx.material(opts.beadMaterial, ctx.metal));
+  const holder = new THREE.Group();
+  holder.position.copy(pivot.position);
+  holder.rotation.copy(pivot.rotation);
+  holder.add(built.group);
+  add(holder, tl);
+  root.updateMatrixWorld(true);
+  const ends = built.ends.map((e) => built.group.localToWorld(e.clone()));
+
+  let band;
+  if (bandPart.type === 'braided-band') {
+    const color = br.str('color', 'red', ['red', 'black', 'brown', 'gold', 'green', 'white']);
+    const width = br.num('width', 4, 1.5, 12);
+    const th = br.num('thickness', 2, 0.8, 5);
+    band = braidedBand(bandPath(ends[0], ends[1], a + th / 2, b + th / 2), width, th, ctx.material(`cord-${color}`), new THREE.Vector3(1, 0, 0), br.int('strands', 4, 3, 6));
+  } else {
+    const style = br.str('style', 'cable', ['cable', 'rope', 'box']);
+    const link = br.num('link', 1.6, 0.6, 6);
+    const rc = chainRadius(link, style);
+    band = chainLinks(bandPath(ends[0], ends[1], a + rc, b + rc), link, ctx.material(bandPart.material, ctx.metal), style);
+  }
+  band.userData.noFrame = true;
+  add(band, bl);
+  root.userData.wrist = { a, b };
+  return { root, view: 'band' };
 }

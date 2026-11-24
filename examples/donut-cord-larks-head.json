@@ -1,0 +1,44 @@
+{
+  "name": "Donut on a Black Cord",
+  "category": "necklace",
+  "style": "traditional, everyday",
+  "materials": [
+    "black satin cord",
+    "jadeite donut"
+  ],
+  "stone_shapes": [
+    "donut"
+  ],
+  "rationale": "A satin cord folded through the hole in a lark's head, finished with two wrapped knots: the classic way to wear a peace buckle.",
+  "features": [
+    "lark's head through the hole",
+    "two wrapped knots"
+  ],
+  "complexity": "low",
+  "manufacturing": [
+    "Cord 1.6 mm; knots wrapped with the same cord; sliding knot at the back (outside the frame)."
+  ],
+  "limitations": [],
+  "preservation": "creative",
+  "parents": [],
+  "model": {
+    "layout": "necklace",
+    "parts": [
+      {
+        "id": "buckle",
+        "type": "donut",
+        "outer": 25,
+        "inner": 6,
+        "thickness": 4.5,
+        "material": "jade-apple-green"
+      },
+      {
+        "type": "cord-loop",
+        "color": "black",
+        "thickness": 1.6,
+        "wraps": 2
+      }
+    ]
+  },
+  "id": "donut-cord-larks-head"
+}

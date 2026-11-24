@@ -92,6 +92,40 @@ function noiseTexture(colours, seed, size = 256) {
 }
 
 /**
+ * Colours a material with 3D value noise in object space (millimetres), mixing colour a and b with
+ * patches of c: veins and mottling continue round edges instead of streaking like a flat map.
+ */
+function solidNoise(material, [a, b, c], seed) {
+  const ca = new THREE.Color(a), cb = new THREE.Color(b), cc = new THREE.Color(c);
+  material.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, { jadeA: { value: ca }, jadeB: { value: cb }, jadeC: { value: cc }, jadeSeed: { value: seed * 7.13 } });
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vJadePos;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvJadePos = position;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>
+varying vec3 vJadePos;
+uniform vec3 jadeA; uniform vec3 jadeB; uniform vec3 jadeC; uniform float jadeSeed;
+float jh(vec3 p) { p = fract(p * 0.3183099 + vec3(0.1, 0.2, 0.3) + jadeSeed); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+float jn(vec3 x) {
+  vec3 i = floor(x); vec3 f = fract(x); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(jh(i), jh(i + vec3(1,0,0)), f.x), mix(jh(i + vec3(0,1,0)), jh(i + vec3(1,1,0)), f.x), f.y),
+             mix(mix(jh(i + vec3(0,0,1)), jh(i + vec3(1,0,1)), f.x), mix(jh(i + vec3(0,1,1)), jh(i + vec3(1,1,1)), f.x), f.y), f.z);
+}
+float jfbm(vec3 p) { float v = 0.0, a = 0.5; for (int k = 0; k < 5; k++) { v += a * jn(p); p *= 2.03; a *= 0.5; } return v; }`)
+      .replace('#include <map_fragment>', `{
+  vec3 q = vJadePos * 0.22;
+  float t = clamp((jfbm(q) - 0.3) / 0.45, 0.0, 1.0);
+  vec3 col = mix(jadeA, jadeB, t);
+  float blotch = jn(q * 1.5 + 9.0);
+  col = mix(col, jadeC, clamp((blotch - 0.62) * 4.0, 0.0, 1.0));
+  diffuseColor.rgb *= col;
+}`);
+  };
+  material.customProgramCacheKey = () => `jade-solid-${a}-${b}-${c}-${seed}`;
+}
+
+/**
  * Creates materials for one model. `photos` maps a source id to a loaded texture (or null in tests).
  * Unknown names are reported through `error` and fall back to a neutral grey.
  */
@@ -106,13 +140,18 @@ export function createMaterials(photos, error) {
 
   function jade(name) {
     const j = JADES[name];
+    // The 2D map stays for renderers that cannot run custom shaders (path tracing); the draft
+    // renderer colours jade in 3D below so that the colour does not streak along a stone's sides.
     const map = noiseTexture([j.a, j.b, j.c].filter(Boolean), seed++);
     const base = new THREE.Color(j.a).lerp(new THREE.Color(j.b), 0.5);
-    return new THREE.MeshPhysicalMaterial({
+    const m = new THREE.MeshPhysicalMaterial({
       color: map ? 0xffffff : base, map, roughness: 0.07, clearcoat: 1, clearcoatRoughness: 0.04, ior: 1.66,
       transmission: j.translucency * 0.6, thickness: 1.5, attenuationColor: base, attenuationDistance: 2,
       sheen: 0.3, sheenColor: new THREE.Color(j.b),
     });
+    m.userData.jade = { name, ...j };
+    solidNoise(m, [j.a, j.b, j.c ?? j.b], seed);
+    return m;
   }
 
   function gem(name) {
@@ -135,12 +174,29 @@ export function createMaterials(photos, error) {
     });
   }
 
-  function photo(id) {
+  function photo(id, fill) {
     if (!Object.hasOwn(photos, id)) {
       error(`photo source ${id} is not a stone source of this project`);
       return new THREE.MeshStandardMaterial({ color: 0x888888 });
     }
     const tex = photos[id];
+    if (fill) {
+      // On a solid that already has the stone's shape (a donut), nothing is cut away: where the
+      // cut-out is transparent (its feathered rim, the hole's edge) the stone's own colour shows.
+      const m = new THREE.MeshBasicMaterial({ color: 0xffffff, map: tex, toneMapped: false });
+      m.userData.fill = new THREE.Color(fill);
+      m.onBeforeCompile = (shader) => {
+        shader.uniforms.fillColor = { value: m.userData.fill };
+        shader.fragmentShader = shader.fragmentShader
+          .replace('#include <common>', '#include <common>\nuniform vec3 fillColor;')
+          .replace('#include <map_fragment>', `#ifdef USE_MAP
+  vec4 sampledDiffuseColor = texture2D( map, vMapUv );
+  diffuseColor.rgb *= mix( fillColor, sampledDiffuseColor.rgb, smoothstep( 0.6, 0.95, sampledDiffuseColor.a ) );
+#endif`);
+      };
+      m.customProgramCacheKey = () => 'photo-fill';
+      return m;
+    }
     // Strict preservation: the photo already carries the stone's own light and colour, so it is
     // shown as photographed, with no relighting and no tone mapping. Only the stone's unseen sides
     // (reconstructed geometry) differ from the photo.
@@ -162,10 +218,17 @@ export function createMaterials(photos, error) {
         m = new THREE.MeshStandardMaterial({ color: CORDS[s.slice(5)], roughness: 0.85 });
       }
     } else if (s && typeof s === 'object') {
-      if (typeof s.photo === 'string') m = photo(s.photo);
+      if (typeof s.photo === 'string') m = photo(s.photo, typeof s.fill === 'string' && /^#[0-9a-fA-F]{6}$/.test(s.fill) ? s.fill : null);
       else if (typeof s.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(s.color)) {
         const metallic = s.kind === 'metal';
-        m = new THREE.MeshPhysicalMaterial({ color: s.color, metalness: metallic ? 1 : 0, roughness: metallic ? 0.15 : 0.3, clearcoat: 0.6 });
+        if (s.kind === 'stone') {
+          // The unseen sides of a photo stone: its average colour, a little darker than the lit face.
+          // Satin rather than glossy: a mirror-like side would show studio reflections the unlit
+          // photo face cannot have.
+          m = new THREE.MeshPhysicalMaterial({ color: new THREE.Color(s.color).multiplyScalar(0.62), roughness: 0.55, envMapIntensity: 0.35 });
+        } else {
+          m = new THREE.MeshPhysicalMaterial({ color: s.color, metalness: metallic ? 1 : 0, roughness: metallic ? 0.15 : 0.3, clearcoat: 0.6 });
+        }
       }
     }
     if (!m) {

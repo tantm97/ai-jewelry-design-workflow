@@ -129,13 +129,17 @@ export function shapeOf(points, hole = null) {
 }
 
 /** Planar UVs over the given box in the XY plane (front projection). */
-export function planarUV(geometry, box) {
+export function planarUV(geometry, box, imageBox = null) {
   const pos = geometry.attributes.position;
   const uv = new Float32Array(pos.count * 2);
   const w = box.max.x - box.min.x || 1, h = box.max.y - box.min.y || 1;
+  // imageBox: where the stone sits in the texture, [left, top, right, bottom] as image fractions.
+  const [l, t, r, b] = Array.isArray(imageBox) && imageBox.length === 4 && imageBox.every(Number.isFinite) ? imageBox : [0, 0, 1, 1];
   for (let i = 0; i < pos.count; i++) {
-    uv[i * 2] = (pos.getX(i) - box.min.x) / w;
-    uv[i * 2 + 1] = (pos.getY(i) - box.min.y) / h;
+    const u = (pos.getX(i) - box.min.x) / w;
+    const v = (pos.getY(i) - box.min.y) / h;
+    uv[i * 2] = l + u * (r - l);
+    uv[i * 2 + 1] = (1 - b) + v * (b - t);
   }
   geometry.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
   return geometry;
