@@ -24,40 +24,68 @@ part's parameters and reports problems as `spec_errors` (and on the image).
 ```
 
 Required: name, category, style, rationale, complexity, model. Card texts use the project's language.
-`parents` must be existing concept ids. `id`, `round` and `created` are added by `jdw`.
+`id`, `round` and `created` are added by `jdw`.
+
+- `parents` must be existing concept ids, from any round. Every concept of a round created with
+  `--from` has them; a fusion lists all its parents and says in `rationale` which element came from
+  which.
+- `preservation`: a model with a photo stone defaults to `strict`. `"strict"` without a photo stone
+  is refused by `jdw concept add`; `"creative"` is for a preset stone that reinterprets the user's
+  stone, and only when the user allowed it.
+- `limitations` holds what the user must know to choose: an assumed stone size ("stone size assumed:
+  18 mm across, 4 mm thick"), a known issue the review left, what the draft renderer cannot show
+  (small diamonds drawn grey, no carving). A renderer limit is written here; it never changes the
+  materials or the structure of the design.
+- `jdw concept add` also refuses a draft that repeats a concept already in the round.
 
 ## Model
 
 ```json
 "model": {
-  "layout": "pendant",
+  "layout": "ring",
   "metal": "gold-18k-yellow",
   "orientation": "north-south",
   "parts": [ { "id": "stone", "type": "cabochon", ... }, { "type": "bezel", "around": "stone" } ]
 }
 ```
 
+A model has these four keys and no others. Nothing is ignored: an unknown key, a parameter a part does
+not read, or a value outside its list is a spec error (`model: unknown key metals; did you mean
+metal?`, `part 2 (bezel): unknown parameter hieght; did you mean height?`).
+
 - **layout**: `pendant`, `necklace` (pendant + chain), `charm`, `ring`, `earring` (one of the pair),
-  `bracelet`, `bangle`, `brooch`, `hair-pin`. The layout adds its default finding (bail, chain,
-  shank, hook, pin…) when the parts do not include one.
+  `bracelet`, `bangle`, `brooch`, `hair-pin`. The layout adds its default finding when the parts have
+  none of the same kind: pendant → bail; necklace → bail and chain; charm → jump ring; ring → shank;
+  earring → hook; bracelet → bracelet chain; bangle → band; brooch → pin; hair-pin → stick.
+- **One finding of each kind.** A piece takes an `earring-hook` **or** a `stud-post`, a `bail` **or** a
+  `jump-ring`, a `chain` **or** a `cord`: giving one replaces the layout's default of that kind
+  (a `stud-post` earring has no hook, a necklace with a `cord` has no chain). Two of one kind, or the
+  same finding twice, is a spec error.
 - **metal**: default metal for every metal part: `gold-18k-yellow`, `gold-18k-rose`,
   `gold-18k-white`, `gold-14k-yellow`, `gold-24k`, `platinum`, `silver-925`.
-- **orientation** (rings, bangles): `north-south` (stone length along the finger, default) or
-  `east-west`.
+- **orientation** (`ring`, `bangle`, `bracelet` only; an error on other layouts): `north-south`
+  (stone length along the finger, default) or `east-west`.
 - **Units**: millimetres. X right, Y up, Z towards the viewer. A stone faces +Z with its length
   along Y. Angles on an outline are clock positions in degrees: 0 = 12 o'clock (top), 90 = 3 o'clock,
   clockwise.
-- Order matters: define a stone before the parts that go `around` it.
-- Any part accepts `"material"` (metal parts default to `model.metal`). Stones and ornaments accept
-  `"position": [x, y, z]` and `"rotation": [rx, ry, rz]` (degrees) to override placement.
+- Order matters: define a stone before the parts that go `around` it. The **first stone is the main
+  stone**: the construction check starts from it.
+- `"material"` is accepted by every part except `cord`, `cord-loop` and `braided-band` (their colour
+  is `color`); metal parts default to `model.metal`.
+- `"position": [x, y, z]` and `"rotation": [rx, ry, rz]` (degrees) are accepted by stones, and by
+  `leaf`, `cloud`, `scroll` and `accent`: these four are placed either `around` a stone (with `angle`,
+  `offset`, `z`; `rotation` turns them in place) or, when the model has no stone or the part gives
+  `position` and no `around`, at `position`. With `around`, `position` is an error. Settings, `petals`,
+  `granules`, `accent-row` and findings follow their stone or the layout and take neither.
 
 ## Materials
 
-- Metals: as above.
+- Metals: as above. In drafts and showcases platinum is a cool white, white gold a slightly warm
+  white, silver the lightest; rose gold is a pale pink.
 - Stone presets: `jade-apple-green`, `jade-imperial-green`, `jade-icy`, `jade-lavender`,
   `jade-yellow`, `jade-honey`, `jade-black`, `jade-white`, `jade-multicolor`, `nephrite-white`,
   `nephrite-green`, `diamond`, `ruby`, `sapphire`, `emerald`, `pearl`, `onyx`, `turquoise`, `coral`,
-  `amber`.
+  `amber`. Small stones (`halo`, `accent`, `accent-row`) are drawn as bright facets in the gem's colour.
 - **The user's stone**: `{"photo": "S1"}` (a source added with role `stone`). The photo's own pixels
   are shown on the front; size defaults to the measured size (`--size`) or the photo's aspect.
   Shape defaults to `photo` (the photo's outline). A **photo donut** (`"type": "donut", "material":
@@ -66,11 +94,12 @@ Required: name, category, style, rationale, complexity, model. Card texts use th
   photo's edge; leave `shape` out, because a shape unlike the photographed stone has corners without photo.
 - Custom colour: `{"color": "#7a1f2b", "kind": "enamel"}` (or `"kind": "metal"`).
 - Cords: `cord-red`, `cord-black`, `cord-brown`, `cord-gold`, `cord-green`, `cord-white` (via the
-  `cord` part's `color`).
+  `color` of `cord`, `cord-loop`, `braided-band`, or the `material` of `bracelet-thread`).
 
 ## Parts
 
-Defaults in brackets. "Around" parts take `around: "<stone id>"` (default: the first stone).
+Defaults in brackets. "Around" parts take `around: "<stone id>"` (default: the first stone). The tables
+list every parameter a part reads; anything else is a spec error.
 
 ### Stones
 
@@ -79,7 +108,7 @@ Defaults in brackets. "Around" parts take `around: "<stone id>"` (default: the f
 | `cabochon` | `shape` oval\|round\|pear\|marquise\|cushion\|rectangle\|octagon\|photo [oval, photo for a photo stone] · `length` [18] · `width` [= length for round] · `height` [0.4 × smaller side] |
 | `plaque` | flat tablet (pai). `shape` [rectangle] · `length` [40] · `width` [26] · `thickness` [5] · `corner` (edge rounding) |
 | `donut` | peace buckle / bi. `outer` [30] · `inner` [0.36 × outer] · `thickness` [6] |
-| `bead` | `diameter` [10] |
+| `bead` | drilled side to side. `diameter` [10] · `hole` (bore diameter, for threads) [0.14 × diameter, at most 1.2] |
 | `faceted` | `cut` round\|oval\|pear\|marquise\|cushion\|emerald\|princess [round] · `width` [6] · `length` · `depth` [0.6 × smaller side] · material [diamond] |
 
 ### Settings (around a stone)
@@ -89,7 +118,7 @@ Defaults in brackets. "Around" parts take `around: "<stone id>"` (default: the f
 | `bezel` | `thickness` [0.8] · `height` (wall height from the back) |
 | `back-plate` | `thickness` [0.7] · `margin` [0.6] |
 | `prongs` | `count` [4; 6 for round faceted] · `style` claw\|round\|double [claw] · `thickness` · `start` (clock angle of the first prong) [45 for 4] |
-| `halo` | `stone_size` [1.3] · `gap` [0.35] · `gem` [diamond] |
+| `halo` | small stones on a metal seat that reaches the stone. `stone_size` [1.3] · `gap` (stone edge to the small stones) [0.35] · `gem` [diamond] |
 | `frame` | open outline at a distance. `offset` [2] · `width` [1] · `thickness` [1] (joined by 4 bars) |
 | `wire-wrap` | `wires` [3] · `thickness` [0.7] |
 
@@ -98,14 +127,16 @@ Defaults in brackets. "Around" parts take `around: "<stone id>"` (default: the f
 | type | parameters |
 |---|---|
 | `petals` | lotus or flower crown behind the stone. `count` [12] · `length` · `width` · `tilt` (degrees up) [15] · `rows` 1–3 · `offset` |
-| `leaf` | `angle` (clock) · `offset` · `length` [8] · `width` · `tilt`; or `position` + `rotation` |
-| `cloud` | ruyi cloud scroll. `angle` · `offset` · `size` [8] · `thickness` |
-| `scroll` | filigree spiral. `angle` · `offset` · `size` [6] · `turns` [1.6] · `thickness` |
-| `granules` | metal beads along the outline. `offset` [1.2] · `size` [0.9] · `count` |
-| `accent` | one small faceted stone. `angle` · `offset` · `size` [2] · `gem` [diamond] |
-| `accent-row` | small stones along an arc. `from`, `to` (clock degrees) [-45, 45] · `size` [1.5] · `gap` · `count` · `gem` |
+| `leaf` | `angle` (clock) · `offset` [-0.5] · `z` · `length` [8] · `width` · `tilt` [10] |
+| `cloud` | ruyi cloud scroll. `angle` · `offset` [-0.4] · `z` · `size` [8] · `thickness` |
+| `scroll` | filigree spiral curling outward from the stone. `angle` · `offset` [-0.3] · `z` · `size` [6] · `turns` [1.6] · `thickness` |
+| `granules` | metal beads along the outline, each overlapping the stone's edge by default. `offset` [0.4 × size] · `size` [0.9] · `count` · `z` |
+| `accent` | one small faceted stone. `angle` · `offset` [0] · `z` · `size` [2] · `gem` [diamond] |
+| `accent-row` | small stones along an arc. `from`, `to` (clock degrees) [-45, 45] · `size` [1.5] · `gap` [0.15] · `count` · `gem` [diamond] |
 
-Ornaments sit just behind the stone's girdle so they never cover the stone; `"z"` overrides depth.
+`offset` is the distance from the stone's outline (negative = under the stone's edge). `leaf`, `cloud`
+and `scroll` sit just behind the stone's girdle so they never cover the stone; `z` overrides the depth
+(for example to meet a `frame`, which lies on the girdle).
 
 ### Findings (placed by the layout)
 
@@ -116,17 +147,18 @@ Ornaments sit just behind the stone's girdle so they never cover the stone; `"z"
 | `chain` | `style` cable\|rope\|box [cable] · `link` [1.8] (runs out of frame) |
 | `cord` | `color` red\|black\|brown\|gold\|green\|white [red] · `thickness` [1.5] · `knots` [2] |
 | `ring-shank` | `inner` diameter [17 ≈ US 6.5] · `width` [2.2] · `thickness` [1.7] · `profile` comfort\|flat\|knife · `taper` (top width × ) [1] · `split` [false] |
-| `bangle-band` | `inner` [58] · `width` [10] · `thickness` [7] · `profile` · material (a stone preset makes an all-jade bangle) |
-| `bracelet-chain` | `inner` [56] · `link` [2.5] |
+| `bangle-band` | `inner` [58] · `width` [10] · `thickness` [7] · `profile` · `taper` · `split` · material (a stone preset makes an all-jade bangle) |
+| `bracelet-chain` | `inner` [56] · `link` [2.5] · `style` cable\|rope\|box [cable] |
 | `earring-hook` | `size` [14] |
-| `stud-post` | `length` [10] |
+| `stud-post` | post with a small pad on the back of the piece; replaces the hook. `length` [10] |
 | `brooch-pin` | `length` |
 | `hair-stick` | `length` [110] |
 
 ### Threads (stones with a hole: `donut`, `bead`, a photo donut)
 
 A thread replaces the layout's bail, chain or bracelet chain. It is built through the stone's hole, so
-it always passes through it and rests on the stone.
+it always passes through it and rests on the stone. Threads take `around` (default: the first stone
+with a hole).
 
 | type | layouts | parameters |
 |---|---|---|
@@ -140,9 +172,24 @@ A thread on a stone without a hole is a spec error. Bracelet stones should be sm
 
 ## Construction check
 
-Every part must touch the stone or a part joined to it (within 0.1 mm). `jdw preview` lists each part
-that does not as `construction`, with its gap in mm, and `jdw concept add` refuses such drafts (and
-drafts never previewed). Fix by moving the part (`offset`, `angle`, `z`) or adding what joins it.
+`jdw preview` lists construction problems as `construction`, and `jdw concept add` refuses such drafts
+(and drafts never previewed). The check measures the real distance between the parts' surfaces:
+
+- **Joined.** Every part must touch the main stone (the first stone; without a stone, the first part)
+  or a part joined to it, within 0.1 mm: `part 4 (cloud): does not touch the piece (0.27 mm from the
+  piece)`. A second stone needs something that holds it (a bezel that touches the rest, a frame, a
+  shared back plate).
+- **Body by body.** Each separate body of a part must be joined: every granule, every stone of an
+  accent row. `part 6 (granules): 82 of its 99 bodies do not touch the piece (0.20 mm to 0.43 mm from
+  the piece)`. The links of one chain count as one body.
+- **Not sunk.** An ornament or finding must not lie inside a stone: reported when most of a body is
+  inside the stone or it reaches more than 1 mm into it: `part 3 (granules): sunk into the stone (…)`.
+  Settings (bezel, prongs, halo, back plate, wire wrap, frame) and threads may overlap their stone.
+
+Fix by moving the part (`offset`, `angle`, `z`) or adding what joins it. Typical cases: ornaments
+outside a `frame` need `"z"` at the frame's height and an `offset` that reaches the frame's outer edge;
+`petals` and `wire-wrap` on a `bead` or `faceted` stone and a `cloud` on a `faceted` stone need a
+setting to stand on (they do not reach the stone by themselves).
 
 ## Example
 
@@ -163,4 +210,20 @@ drafts never previewed). Fix by moving the part (`offset`, `angle`, `z`) or addi
 }
 ```
 
-More in `${CLAUDE_PLUGIN_ROOT}/examples/`.
+More examples, in `${CLAUDE_PLUGIN_ROOT}/examples/`. Read the one you need by its exact path; do not
+list the folder (listing it is blocked in a user's session).
+
+| file | what it shows |
+|---|---|
+| `lotus-necklace.json` | necklace: bezel-set cabochon, petal crown, bail and chain |
+| `wrapped-pendant.json` | pendant: wire-wrapped cabochon on a cord |
+| `peace-buckle-cord.json` | pendant: donut hung from a bail on a cord |
+| `donut-gold-chain.json` | necklace: chain threaded through a donut's hole (`chain-through`) |
+| `donut-cord-larks-head.json` | necklace: donut on a cord in a lark's head (`cord-loop`) |
+| `donut-red-braided-bracelet.json` | bracelet: donut centre, cord to spacer beads, braided band (`bracelet-thread`, `braided-band`) |
+| `donut-gold-chain-bracelet.json` | bracelet: donut centre, wire to spacer beads, chain band (`bracelet-thread`, `chain-band`) |
+| `halo-ring.json` | ring: prongs, halo, ring shank |
+| `drop-earring.json` | earring: bead drop with an accent on a hook |
+| `icy-bangle.json` | bangle: a plain bangle band |
+| `cloud-brooch.json` | brooch: plaque on a back plate with frame, clouds, scrolls and granules |
+| `leaf-hairpin.json` | hair pin: bezel-set cabochon with leaves on a hair stick |

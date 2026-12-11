@@ -16,6 +16,39 @@
 <body>
 <div id="errors"></div>
 <div id="label"></div>
+<script>
+// Watchdog, a classic script so that it runs even when the module below cannot: a script that fails to
+// load or stops with an error is reported the way spec errors are, instead of leaving jdw to wait.
+(function () {
+  var q = new URLSearchParams(location.search), sent = false;
+  function fail(message) {
+    if (sent || window.__jdw) return; // the page script already drew or reported
+    sent = true;
+    var el = document.getElementById('errors');
+    el.textContent = 'Design spec problems (1):\n\u2022 ' + message;
+    el.style.display = 'block';
+    window.__jdw = { errors: [message] };
+    document.title = 'failed';
+    if (q.get('report') !== '1') return;
+    fetch('/api/render-report', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ concept: q.get('concept') || 'draft-' + q.get('draft'), view: q.get('view') || 'three-quarter', errors: [message] })
+    }).catch(function () {});
+  }
+  function why(e) {
+    var t = e.target;
+    if (t && t !== window && t.tagName === 'SCRIPT') return 'the renderer could not start: ' + ((t.src || '').split('/').pop().split('?')[0] || 'a script') + ' or a script it imports failed to load';
+    if (t && t !== window) return null; // an image or other resource: the page script names those itself
+    return 'the renderer stopped: ' + (e.message || 'script error') + (e.filename ? ' (' + e.filename.split('/').pop() + ':' + e.lineno + ')' : '');
+  }
+  addEventListener('error', function (e) { var m = why(e); if (m) fail(m); }, true);
+  addEventListener('unhandledrejection', function (e) { fail('the renderer stopped: ' + ((e.reason && e.reason.message) || e.reason)); });
+  addEventListener('load', function () {
+    setTimeout(function () { if (!window.__jdwStarted) fail('the renderer could not start: its scripts did not load'); }, 3000);
+  });
+})();
+</script>
 <script type="module" src="./render.js"></script>
 </body>
 </html>

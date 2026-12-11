@@ -10,8 +10,8 @@ structures, settings, proportions and materials, explore boldly, and stay honest
 photo and a render can and cannot show.
 
 Claude does not generate raster images. Every image is a 3D model you describe as a **design
-spec** (JSON) and that `jdw` renders locally in a headless Chrome or Edge. Nothing leaves the
-machine. Read [references/spec-format.md](references/spec-format.md) before writing your first
+spec** (JSON) and that `jdw` renders locally in a headless browser (Chrome, Edge,
+Chromium or Brave). Nothing leaves the machine. Read [references/spec-format.md](references/spec-format.md) before writing your first
 spec in a session.
 
 ## Rules that always hold
@@ -19,17 +19,20 @@ spec in a session.
 1. **The user's stone is never altered silently.** A stone from a photo is shown with the photo's
    own pixels (`"material": {"photo": "S1"}`, `"preservation": "strict"`). Never swap it for a
    preset that "looks nicer". Use a preset instead only when the user allows reinterpretation, and
-   then set `"preservation": "creative"` and say so.
+   then set `"preservation": "creative"` and say so. **Only `jdw` touches a user photo**: never edit,
+   clean, crop or recolour one with your own script or tool. A poor cut-out is fixed with a
+   `--stone`/`--hole` hint or a new photo; otherwise it is shown as it is and disclosed.
 2. **Never state authenticity, treatment (A/B/C jade), origin or internal integrity** from photos.
    Suggest a gem laboratory when asked.
 3. **Approvals are the user's.** Record a decision only when the user makes it (gallery, or an
    explicit "approve R2-03" in chat → `jdw decide`). An approval is final; changes become new
    concepts with the approved one as a parent.
-4. **Several distinct concepts.** Default 6 per round (the user may ask for 4, 8, 12 or any number).
-   One concept only when asked.
+4. **Several distinct concepts.** An exploration round has 6 by default (the user may ask for 4, 8,
+   12 or any number); one concept only when asked. Refinement rounds have their own counts (step 7).
 5. **Renders are conceptual visualisations**, not CAD or manufacturing drawings. Views other than
    the photographed one are reconstructed. Say so when it matters.
-6. **Ask only what changes the outcome.** Make reasonable creative decisions when the user delegates.
+6. **Ask only what changes the outcome**, at most one question per message, never in the middle of
+   a round. Make reasonable creative decisions when the user delegates.
 
 ## Tools
 
@@ -37,19 +40,25 @@ spec in a session.
 
 | Step | Command |
 |---|---|
-| Projects | `jdw project list` · `jdw project new "<title>" --language en\|vi` · `jdw project show <p>` · `jdw project language <p> vi` |
-| Images | `jdw source add <p> <file> --role stone\|structure\|style\|material\|element\|design [--size 20x15x7] [--note "..."]`; a stone that is not alone on a plain background: `--stone cx,cy,rx,ry[,deg] [--hole cx,cy,rx,ry]`, with `--check` first |
-| Round | `jdw round new <p> --request "<what the user asked>" [--from <round>]` |
-| Draft check | `jdw preview <p> <draft.json>... [--view front]` → PNGs in `<p>/drafts/previews/` |
-| Add concepts | `jdw concept add <p> --round <n> <draft.json>...` (all or nothing; ids R<n>-01…) |
-| Render | `jdw render <p> [--round n] [--concept R1-02] [--view front --view side]` |
-| Showcase | `jdw showcase <p> --concept R1-02 --scene bokeh-blue [--scene wrist] [--size 1200] [--samples 256]` (path traced product photo, ~2 min each; run in the background) |
+| Projects | `jdw project list` · `jdw project new "<title>" --language en\|vi [--id <short-id>]` · `jdw project show <p>` · `jdw project language <p> vi` |
+| Images | `jdw source add <p> <file> --role stone\|structure\|style\|material\|element\|design [--size 20x15x7] [--size-assumed] [--note "..."] [--stone cx,cy,rx,ry[,deg]] [--hole cx,cy,rx,ry] [--check]` · `jdw source set <p> S1 --size 22x22x5 --size-measured`. Sizes in mm: `15` (diameter), `LxW` or `LxWxH` |
+| Draft check | `jdw preview <p> <draft.json>... [--view front --view three-quarter]` → PNGs in `<p>/drafts/previews/` |
+| Round, concepts | `jdw round new <p> --request "<what the user asked>" [--from <round>]` (only just before adding) · `jdw concept add <p> --round <n> <draft.json>...` (all or nothing; ids R<n>-01…) · `jdw concept show <p> R1-02` |
+| Render | `jdw render <p> [--round n] [--concept R1-02] [--view front --view side]` (views: front, three-quarter, side, back, top) |
+| Showcase | `jdw showcase <p> --concept R1-02 --scene bokeh-blue [--scene wrist] [--size 1200] [--samples 256]` (path-traced product photo, ~2 min each; run in the background) |
 | Gallery | `jdw gallery <p> --open` (run in the background; it keeps serving) |
-| Feedback | arrives automatically with the user's next message; else `jdw feedback <p> --mark-delivered` |
-| Decision | `jdw decide <p> --approve R2-03` (only when the user says so) |
+| Feedback | arrives by itself with the user's next message · `jdw feedback <p> --last` (the most recent feedback and whether it was delivered) · `jdw feedback <p> --mark-delivered` |
+| Decision | `jdw decide <p> --approve R2-03 [--note "..."]` · `--reject R2-04` · `--approve R2-04 --overturn` (approve a design the user rejected earlier). Only on the user's explicit word |
 | Export | `jdw export <p> [--concept R2-03]` (approved concepts by default) |
 
 Projects live in `./jewelry-projects/` of the folder Claude Code runs in.
+
+**Shell conventions** (anything else stops at a permission prompt):
+- One `jdw` command per Bash call, with the literal project id; the `jdw showcase` commands of one
+  request may be joined with `;`. No shell variables (`P=...`), `$(...)`, `&&`, `cd`, heredocs, `sed`,
+  `sips` or scripts.
+- Write drafts with Write and change them with Edit: never rewrite a whole draft to change two
+  values. Read plugin files by exact path; do not list plugin folders.
 
 ## Workflow
 
@@ -58,7 +67,10 @@ Projects live in `./jewelry-projects/` of the folder Claude Code runs in.
 - New session, no language known: ask once, **English or Tiếng Việt**, default English. Speak that
   language from then on; card texts (name, style, rationale, features…) are written in it too.
   Everything else you write to files stays English.
-- `jdw project list`; resume a matching project (`jdw project show`) or create one.
+- `jdw project list`; resume a matching project or create one.
+- **Resumed project**: run `jdw project show <p>` and `jdw feedback <p> --last`; if that feedback was
+  not acted on (nothing made or decided after it), say what it asked and act on it. Restart the
+  gallery (step 6).
 
 ### 2. Intake
 
@@ -68,27 +80,31 @@ Projects live in `./jewelry-projects/` of the folder Claude Code runs in.
 - Decide each image's role: `stone` (the user's own material), `structure` (a jewelry piece whose
   construction to follow), `style`, `material`, `element` (a motif to borrow), `design` (an earlier
   design). **If a role is unclear, ask** before planning.
-- `jdw source add` each image. For a stone, open the `cutout_file` it prints and check the
-  outline. A donut or bi photo reports its `hole` (diameter in mm when `--size` is given): the hole
-  stays open in the cut-out and a `donut` part with `{"photo": "S1"}` takes its sizes from it. Ask for
-  dimensions if they matter and are unknown (size changes proportions); otherwise assume and say so.
-- **Everyday photos** (a stone in a hand, on creased paper, among others) and any cut-out with
-  confidence under 0.8, a pale rim, or part of the stone missing: point at the stone yourself.
-  1. Estimate an ellipse around the one stone: centre, half width, half height, as fractions of the
-     photo's width and height, plus its clockwise tilt in degrees if it leans; the same for a hole.
-  2. `jdw source add <p> <file> --role stone --stone 0.7,0.3,0.12,0.16 --hole 0.7,0.3,0.03,0.04 --check`
-     and open the `overlay` it prints: the red line must sit on the stone's edge. The edge is found in
-     the photo, so a hint off by a tenth of the radius is fine.
-  3. Off the edge or confidence under 0.8: correct the hint, at most twice. A good line: run it again
-     without `--check`.
-  4. Still wrong after three hints (usually stones that touch): say what failed and ask for a photo with
-     that stone apart from the others. Never switch to a preset stone on your own.
+- **Check a stone photo before adding it** (a source cannot be removed):
+  1. `jdw source add <p> <file> --role stone --check`. An everyday photo (a stone in a hand, on
+     creased paper, among others) gets a hint from the start: `--stone 0.7,0.3,0.12,0.16` is an
+     ellipse around the one stone (centre, half width, half height as fractions of the photo's width
+     and height, plus a clockwise tilt in degrees); `--hole 0.7,0.3,0.03,0.04` the same for a hole.
+  2. Open the `overlay` it prints: the red line must sit on the stone's edge (the edge is found in
+     the photo, so a hint off by a tenth of the radius is fine). Off the edge, a pale rim, part of
+     the stone missing or confidence under 0.8: correct the hint, at most twice. Under 0.4 no stone
+     was found and the photo is refused, with or without a hint.
+  3. A good line: the same command without `--check`. Still wrong after three hints (usually stones
+     that touch): say what failed and ask for a photo with that stone apart from the others. Never
+     switch to a preset stone on your own.
+- A donut or bi photo reports its `hole` (diameter in mm when a size is given): the hole stays open in
+  the cut-out and a `donut` part with `{"photo": "S1"}` takes its sizes from it.
+- **Size.** Unknown: assume a typical one, record it with `--size 18x18x4 --size-assumed`, state it
+  in the step 4 message and list it in every concept's `limitations`. When it changes what is
+  suitable (a 15 mm donut suits a bracelet, a 30 mm one does not), ask for it once, in that same
+  message, and continue with the assumption: never ask at the end of a round. The real size given
+  later: `jdw source set <p> S1 --size 22x22x5 --size-measured`, then say which concepts it changes.
 - Several stones in one photo: ask which one when the request does not say. Each hint on the same photo
   makes its own source (S1, S2…).
 - Describe what you see in the stone (shape, colour distribution, texture, translucency, marks,
   existing holes) in plain words, without grading claims.
 
-### 3. Mode (announce it; the user can override)
+### 3. Mode (the user can override)
 
 | Inputs | Mode | Read |
 |---|---|---|
@@ -97,33 +113,45 @@ Projects live in `./jewelry-projects/` of the folder Claude Code runs in.
 | stone image(s) + brief | creative design within the brief | §Creative |
 | any reference image | reference design: adapt, fuse, transfer elements | §Reference |
 
-### 4. Plan the round
+### 4. Plan the round, then tell the user
 
-Follow [references/exploration.md](references/exploration.md): fill the diversity matrix, run the
-self-critique, then show the user a short brief per concept (one line each: id-to-be, name,
-category, the idea). Do **not** wait for approval of the briefs: continue to step 5 and mention
-they can stop or redirect you at any time.
-
-Knowledge for decisions: [knowledge/jadeite.md](references/knowledge/jadeite.md),
-[knowledge/settings.md](references/knowledge/settings.md),
-[knowledge/styles.md](references/knowledge/styles.md),
-[knowledge/making.md](references/knowledge/making.md). Load only what the round needs.
+1. Follow [references/exploration.md](references/exploration.md): fill the diversity matrix and run
+   the self-critique, both silently. Knowledge, loaded only when the round needs it:
+   [jadeite](references/knowledge/jadeite.md), [settings](references/knowledge/settings.md),
+   [styles](references/knowledge/styles.md), [making](references/knowledge/making.md).
+2. **Before writing the first draft, send one chat message** (the user otherwise waits minutes seeing
+   nothing): the mode; two lines on what you see in the stone; your assumptions (the size, with the
+   size question if it matters); one line per planned concept (number, name, category, the idea).
+3. Do **not** wait for an answer: go on to step 5 in the same turn; say they can stop or redirect you
+   at any time. If the round you deliver differs from this list, say what changed and why.
 
 ### 5. Draft, preview, review, add, render
 
-1. `jdw round new <p> --request "..."` (with `--from <n>` when refining).
-2. Write one draft per concept to `jewelry-projects/<p>/drafts/round-<n>/<slug>.json`
-   ([spec-format](references/spec-format.md); examples in `${CLAUDE_PLUGIN_ROOT}/examples/`).
-3. `jdw preview <p> <drafts...>`. Fix every `spec_errors` and every `construction` entry (a part
-   that does not touch the piece, with its gap in mm) before the review; `jdw concept add` refuses
-   drafts with construction problems or never previewed.
-4. Review: launch the **`jewelry-design:visual-reviewer`** agent (not any other plugin's reviewer) with the brief, the draft paths, the preview PNG
-   paths and the stone cut-out paths. Apply its fixes to the drafts and preview again, at most **two
-   correction passes**. Remaining issues are shown to the user, never hidden.
-5. `jdw concept add <p> --round <n> <drafts...>` then `jdw render <p> --round <n>`.
+1. Write one draft per concept to `jewelry-projects/<p>/drafts/round-<n>/<slug>.json`, `<n>` being
+   the round to come (one more than the last in `jdw project show`). Format and the list of example
+   specs: [spec-format](references/spec-format.md).
+2. `jdw preview <p> <drafts...>`; with a photo stone add `--view front --view three-quarter`. Fix
+   every `spec_errors` entry (an unknown or misspelt parameter is one) and every `construction`
+   entry (a part that does not touch the piece, with its gap in mm), then preview again.
+3. **Review call 1**: the **`jewelry-design:visual-reviewer`** agent (not another plugin's reviewer),
+   in the foreground, on all drafts: give it the brief, the round type (step 7), the draft paths, the
+   preview PNG paths and the stone cut-out paths.
+4. Apply every `must` finding of kind `design` or `spec` and the `should` ones you agree with, then
+   preview the changed drafts. A `renderer limit` finding gets a `limitations` line, **never a design
+   change**: do not change materials or structure because of how the draft renderer shades them
+   (small diamonds drawn grey, the tone of platinum). Clipped framing is fixed with another view.
+5. **Review call 2**, only if a model changed: a new foreground call (not a resumed or background
+   agent) on only the changed drafts, saying which and what changed. After it, change only card
+   text. A `must` on geometry that remains: drop the concept, or show it with the issue in its
+   `limitations` and in your message. There is no third call.
+6. `jdw round new <p> --request "..."` (`--from <n>` when refining), then
+   `jdw concept add <p> --round <n> <drafts...>`, then `jdw render <p> --round <n>`. The round is
+   created only now, so a redirect leaves no empty round. `concept add` refuses a draft not
+   previewed since its last change, one whose preview reported `spec_errors` or `construction`, a duplicate of a concept already in the round, and
+   `"preservation": "strict"` without a photo stone (a photo stone defaults to strict).
 
-Do not read every render yourself in the main conversation: the reviewer does that. Look at an image
-yourself only to answer the user or to settle a disagreement.
+Never end your turn or ask the user something during steps 1–6. Do not read every preview yourself
+in the main conversation: the reviewer does; open one to settle a finding you doubt.
 
 ### Complete, wearable pieces
 
@@ -132,53 +160,78 @@ band, earrings their hooks. Nothing floats: the construction check enforces it.
 
 **Stones with a hole** (donut, bi, bead) asked for as a necklace, pendant or bracelet are threaded
 first: chain through the hole, cord in a lark's head with wrapped knots, bracelet cord or wire to gold
-spacer beads with a braided or chain band (see [spec-format](references/spec-format.md) §Threads and
-`examples/donut-*.json`). Do not drill, glue or clamp the stone unless the user asks. A round still
-spreads the other axes (metal, cord colour, band, beads, knots, proportion).
+spacer beads with a braided or chain band (see [spec-format](references/spec-format.md) §Threads;
+read `${CLAUDE_PLUGIN_ROOT}/examples/donut-gold-chain.json`, `donut-cord-larks-head.json`,
+`donut-red-braided-bracelet.json` or `donut-gold-chain-bracelet.json`). Do not drill, glue or clamp
+the stone unless the user asks. A round still spreads the other axes (metal, cord colour, band,
+beads, knots, proportion).
 
-### 6. Gallery
+### 6. Gallery and the end-of-round message
 
-- Start it once per session in the background: `jdw gallery <p> --open` (Bash
-  `run_in_background`). It shows every round, lets the user open a design, rotate it in 3D,
-  compare 2–4, select, approve, reject, comment, ask for product photos (scenes per design), and send.
-- Tell the user, in their language: review in the gallery, press **Send to Claude**, then type
-  anything here (for example "done"). Feedback is added to your context automatically.
-- Also present the round in chat: a compact table (id, name, category, one-line idea) so the user
-  can answer here instead.
+- Start the gallery once per session in the background: `jdw gallery <p> --open` (Bash
+  `run_in_background`). It shows every round, lets the user open a design, rotate it in 3D, compare
+  2–4, shortlist, approve, reject, comment, ask for product photos (up to 8 per send) and send. It asks
+  the user to confirm approvals and shows a banner until their feedback has reached you.
+- Restarting it (new session, it stopped): always with `--open`, and tell the user the old tab no
+  longer works. If it reports that it could not use the requested port, give the address it printed.
+- **End every round with one message, in this order:** (1) the gallery address and what to do
+  there: review, press **Send to Claude** (**Gửi cho Claude** in a Vietnamese project: name the label
+  of the project's language), then type any message here; (2) a compact table (id, name, category,
+  one-line idea) so the user can answer in chat instead; (3) at most three caveats that affect a
+  choice (the rest are on the cards); (4) at most one question.
 
 ### 7. Feedback and refinement
 
-Read [references/refinement.md](references/refinement.md). In short: approvals are final; keep what
-the user praised; change only what they asked; fusion names every parent and which element comes
-from which; a new round per iteration with `--from`; diversity still applies within the new
-constraints; going back to an earlier round means branching from its concepts.
+Read [references/refinement.md](references/refinement.md) before acting on feedback. The kind of
+request decides the round:
 
-**Product photos asked for in the gallery** ("Product photos asked for: R1-02 in studio"): the request
-is not a selection or an approval. Run exactly the `jdw showcase` commands given, in one background
-Bash command, one after the other (about 2 minutes per image; say so). The open gallery shows each image
-as waiting, being rendered, done or failed, and the images appear there by themselves. Photos alone start
-no new round. Details: [references/refinement.md](references/refinement.md) §Product photo requests.
+| The user asks for | Round |
+|---|---|
+| new ideas, a new brief | exploration: N distinct concepts (default 6) |
+| one change ("thinner bail on 02") | 1 concept: that design with only that change |
+| a fusion ("mounting of 02, petals of 05") | 1 faithful fusion, plus up to 2 alternates; every parent named, and which element comes from which |
+| "more like 02" | N concepts that keep what defines 02 and spread only the axes left open |
+| other materials or colours | the same geometry, only material fields changed |
 
-Extra views for selected designs: `jdw render <p> --concept <id> --view front --view side --view back`
-and say they are reconstructed views of the same geometry.
+Every concept of a `--from` round lists its `parents`. A shortlist (selected designs) is not an
+instruction: confirm it and ask what to do with it, unless a comment says.
+
+**Product photos asked for in the gallery** ("Product photos asked for: R1-02 in studio") are not a
+shortlist or an approval and start no round: run exactly the `jdw showcase` commands given, joined
+with `;` in one background Bash call (more than 4 images: confirm first, see below). The open
+gallery shows each image as waiting, being rendered, done or failed. Details: [references/refinement.md](references/refinement.md) §Product photo requests.
 
 ### Showcase images
 
-When the user selects or approves designs, or asks for demo/product images, offer showcase images
-(they can also ask for them in the gallery, on the open design):
-path-traced product photos of the same geometry in a scene: `studio` (light sweep), `bokeh-blue` or
+Path-traced product photos of the same geometry in a scene: `studio` (light sweep), `bokeh-blue` or
 `bokeh-warm` (piece in focus, soft lights behind), `suede` (standing on a suede surface), `wrist`
-(bracelets and bangles only, on a wrist form). Pick scenes that suit the piece, run `jdw showcase` in
-the background (about 2 minutes per image at 1200 px, 256 samples; say so), then have the
-`jewelry-design:visual-reviewer` check them and give the user the files (they also appear in the
-gallery). A photo stone's face keeps the photo's own pixels; its rim, sides, back and the light around it
-are reconstructed: say so. Images are never overwritten.
+(bracelets and bangles only, on a wrist form). Offer them when the user shortlists or approves
+designs or asks for demo or product images; pick scenes that suit the piece and run `jdw showcase`
+in the background (about 2 minutes per image at 1200 px, 256 samples; say so). **More than 4 images
+in one request: state the total time and confirm first.**
+
+Up to 4 images you check yourself, opening each one:
+- the stone's face matches the cut-out (pattern, colours, outline);
+- nothing floats, and nothing sinks into the surface or the wrist;
+- the whole piece is in frame and the stone is in focus;
+- the scene suits the piece.
+
+A larger batch goes to the `jewelry-design:visual-reviewer`. An image that fails a line: say so and
+offer another scene or a corrected concept (images are never overwritten). Give the user the files
+(they also appear in the gallery) and say that a photo stone's face keeps the photo's own pixels
+while its rim, sides, back and the light around it are reconstructed.
 
 ### 8. Delivery
 
-When the user approves a final design (gallery or explicit chat): `jdw export <p>` (renders,
-showcase images with their notes, the design sheet). Summarise what is in the package and repeat that it is conceptual: dimensions are indicative and a bench
-jeweller or CAD designer must confirm construction.
+- After an approval, **offer the export once**. Do not export on your own when the same feedback
+  also asks for refinements: do those first.
+- Before exporting, render the views each approved concept lacks (reconstructed views):
+  `jdw render <p> --concept <id> --view front --view side --view back`, plus `--view top` for a ring.
+- `jdw export <p>` writes the package in the project's language: renders, showcase images with their
+  notes, the design sheet, the stone data and the decisions. `--concept <id>` for a design that is
+  not approved only when the user asks; say the package marks it as not decided.
+- Summarise the package and repeat that it is conceptual: dimensions are indicative and a bench
+  jeweller or CAD designer must confirm construction.
 
 ## When the parts library cannot express an idea
 
@@ -188,7 +241,9 @@ describe the carving in the card"), approximate with available parts, and put th
 
 ## Failure handling
 
-- `jdw render` says no browser: ask the user to install Chrome or Edge, or set `JDW_BROWSER`.
+- `jdw render` says no browser: ask the user to install Chrome, Edge, Chromium or Brave, or to set
+  `JDW_BROWSER` to a browser's path.
 - A render failed: the other concepts are kept; retry that concept once, then report it.
 - The binary download failed: the launcher prints the reason; offer to retry later.
-- Never loop: two correction passes per concept per round, then report.
+- Never loop: two reviewer calls per round, three hints per photo, one retry per render, then report.
+  A command stopped by a permission prompt is not retried in another shape (see Shell conventions).

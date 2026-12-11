@@ -3,6 +3,7 @@
 use crate::browser;
 use crate::error::{fail, JdwError, Result};
 use crate::ids;
+use crate::lock;
 use crate::project;
 use crate::server;
 use serde_json::{json, Value};
@@ -58,7 +59,6 @@ pub fn run(root: &Path, project_id: &str, req: &Request) -> Result<Value> {
         req.views.to_vec()
     };
     let browser = browser::find()?;
-    let decisions = project::decisions(&dir);
     let ctx = Arc::new(server::Ctx {
         dir: dir.clone(),
         project_id: project_id.to_string(),
@@ -67,7 +67,7 @@ pub fn run(root: &Path, project_id: &str, req: &Request) -> Result<Value> {
         showcase: Mutex::new(HashMap::new()),
     });
     let running = server::start(Arc::clone(&ctx), 0)?;
-    let profile = std::env::temp_dir().join(format!("jdw-browser-{}", std::process::id()));
+    let session = browser::Session::start("browser", &[]);
     let mut results = Vec::new();
     let started = Instant::now();
     for id in &targets {
@@ -75,10 +75,16 @@ pub fn run(root: &Path, project_id: &str, req: &Request) -> Result<Value> {
             continue;
         };
         let rdir = ids::round_dir(&dir, r).join("renders");
+        // An approved concept whose file was changed since is not drawn at all.
+        let changed = project::check_unchanged(&dir, id).err();
         for view in &views {
             let file = rdir.join(format!("{id}-{view}.png"));
-            if decisions.get(id).map(String::as_str) == Some("approved") && file.is_file() {
-                results.push(json!({ "concept": id, "view": view, "file": file, "kept": "approved designs are never re-rendered" }));
+            if let Some(e) = &changed {
+                results.push(json!({ "concept": id, "view": view, "error": e.to_string() }));
+                continue;
+            }
+            if keeps_approved(&dir, id, &file) {
+                results.push(kept(id, view, &file));
                 continue;
             }
             let tmp = rdir.join(format!(".{id}-{view}.tmp.png"));
@@ -88,13 +94,14 @@ pub fn run(root: &Path, project_id: &str, req: &Request) -> Result<Value> {
             );
             let shot = Job {
                 browser: &browser,
-                profile: &profile,
+                session: &session,
                 url: &url,
                 tmp: &tmp,
                 file: &file,
                 size: req.size,
                 ctx: &ctx,
                 key: format!("{id}/{view}"),
+                concept: Some((&dir, id)),
             };
             let mut r = shoot(&shot);
             r["concept"] = json!(id);
@@ -103,7 +110,7 @@ pub fn run(root: &Path, project_id: &str, req: &Request) -> Result<Value> {
         }
     }
     running.stop();
-    let _ = std::fs::remove_dir_all(&profile);
+    drop(session);
     let failed = results.iter().filter(|r| r.get("error").is_some()).count();
     project::log(
         &dir,
@@ -111,6 +118,7 @@ pub fn run(root: &Path, project_id: &str, req: &Request) -> Result<Value> {
         json!({ "concepts": targets, "views": views, "failed": failed }),
     )?;
     Ok(json!({
+        "problems": problem_count(&results),
         "results": results,
         "failed": failed,
         "seconds": (started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
@@ -118,9 +126,48 @@ pub fn run(root: &Path, project_id: &str, req: &Request) -> Result<Value> {
     }))
 }
 
+/// An approved concept keeps the image it has.
+fn keeps_approved(dir: &Path, id: &str, file: &Path) -> bool {
+    file.is_file() && project::decisions(dir).get(id).map(String::as_str) == Some("approved")
+}
+
+fn kept(id: &str, view: &str, file: &Path) -> Value {
+    json!({ "concept": id, "view": view, "file": file, "kept": "approved designs are never re-rendered" })
+}
+
+/// Moves a finished image into place, unless the concept was approved while it was drawn and
+/// already has this image: then the new one is dropped. Ok(false) when the old image was kept.
+/// Holds the project's lock, so a decision cannot land between the check and the move.
+fn replace_image(dir: &Path, id: &str, tmp: &Path, file: &Path) -> Result<bool> {
+    let _lock = lock::project(dir)?;
+    if keeps_approved(dir, id, file) {
+        let _ = std::fs::remove_file(tmp);
+        return Ok(false);
+    }
+    std::fs::rename(tmp, file)
+        .map(|()| true)
+        .map_err(|e| JdwError::new(format!("could not save {}: {e}", file.display())))
+}
+
+/// How many images were drawn with something wrong: spec errors, construction problems, or no
+/// report from the page. Images that failed are counted apart.
+fn problem_count(results: &[Value]) -> usize {
+    let some = |v: &Value| match v {
+        Value::Array(a) => !a.is_empty(),
+        Value::String(_) => true,
+        _ => false,
+    };
+    results
+        .iter()
+        .filter(|r| {
+            r.get("error").is_none() && (some(&r["spec_errors"]) || some(&r["construction"]))
+        })
+        .count()
+}
+
 struct Job<'a> {
     browser: &'a Path,
-    profile: &'a Path,
+    session: &'a browser::Session,
     url: &'a str,
     tmp: &'a Path,
     file: &'a Path,
@@ -128,6 +175,8 @@ struct Job<'a> {
     ctx: &'a server::Ctx,
     /// Report key the page posts under: "<concept or draft>/<view>".
     key: String,
+    /// The project and concept the image belongs to; None for a draft preview.
+    concept: Option<(&'a Path, &'a str)>,
 }
 
 /// One screenshot, saved atomically, with the page's own error report. A shot is retried once when
@@ -141,7 +190,7 @@ fn shoot(j: &Job) -> Value {
         }
         let outcome = browser::screenshot(&browser::Shot {
             browser: j.browser,
-            profile: j.profile,
+            session: j.session,
             url: j.url,
             out: j.tmp,
             width: j.size,
@@ -171,9 +220,22 @@ fn shoot(j: &Job) -> Value {
             let _ = std::fs::remove_file(j.tmp);
             continue;
         }
-        if let Err(e) = std::fs::rename(j.tmp, j.file) {
-            let _ = std::fs::remove_file(j.tmp);
-            return json!({ "error": format!("could not save {}: {e}", j.file.display()) });
+        let saved = match j.concept {
+            Some((dir, id)) => replace_image(dir, id, j.tmp, j.file),
+            None => std::fs::rename(j.tmp, j.file)
+                .map(|()| true)
+                .map_err(|e| JdwError::new(format!("could not save {}: {e}", j.file.display()))),
+        };
+        match saved {
+            Ok(true) => {}
+            // Approved while it was being drawn: the image the user approved stays.
+            Ok(false) => {
+                return json!({ "file": j.file, "kept": "approved designs are never re-rendered" })
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(j.tmp);
+                return json!({ "error": e.to_string() });
+            }
         }
         return match report {
             Some(r) => json!({
@@ -245,7 +307,7 @@ pub fn preview(
         showcase: Mutex::new(HashMap::new()),
     });
     let running = server::start(Arc::clone(&ctx), 0)?;
-    let profile = std::env::temp_dir().join(format!("jdw-browser-{}", std::process::id()));
+    let session = browser::Session::start("browser", &[]);
     let out = dir.join("drafts").join("previews");
     crate::fsx::create_dir(&out)?;
     let started = Instant::now();
@@ -270,30 +332,183 @@ pub fn preview(
             );
             let mut r = shoot(&Job {
                 browser: &browser,
-                profile: &profile,
+                session: &session,
                 url: &url,
                 tmp: &tmp,
                 file: &file,
                 size,
                 ctx: &ctx,
                 key: format!("draft-{i}/{view}"),
+                concept: None,
             });
             r["draft"] = json!(stem);
             r["view"] = json!(view);
-            if let Some(list) = r["construction"].as_array() {
-                let problems: Vec<String> = list
-                    .iter()
-                    .filter_map(|e| e.as_str().map(str::to_string))
-                    .collect();
-                crate::concepts::record_check(&dir, &drafts[i].1, &problems)?;
-            }
+            record_preview(&dir, &drafts[i].1, &r)?;
             results.push(r);
         }
     }
     running.stop();
-    let _ = std::fs::remove_dir_all(&profile);
+    drop(session);
     let failed = results.iter().filter(|r| r.get("error").is_some()).count();
-    Ok(
-        json!({ "results": results, "failed": failed, "seconds": (started.elapsed().as_secs_f64() * 10.0).round() / 10.0 }),
-    )
+    Ok(json!({
+        "problems": problem_count(&results),
+        "results": results,
+        "failed": failed,
+        "seconds": (started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+    }))
+}
+
+/// Records what one preview image says about its draft, for `jdw concept add`. A check is
+/// recorded only when the page sent both lists; a page that reported without the construction
+/// list failed before the check ran, so an earlier pass of the same draft is forgotten. No report
+/// at all (the browser failed) changes nothing.
+fn record_preview(dir: &Path, draft: &Value, result: &Value) -> Result<()> {
+    let texts = |v: &Value| -> Option<Vec<String>> {
+        Some(
+            v.as_array()?
+                .iter()
+                .filter_map(|e| e.as_str().map(str::to_string))
+                .collect(),
+        )
+    };
+    match (
+        texts(&result["construction"]),
+        texts(&result["spec_errors"]),
+    ) {
+        (Some(construction), Some(spec)) => {
+            crate::concepts::record_check(dir, draft, &construction, &spec)
+        }
+        (None, Some(_)) => crate::concepts::forget_check(dir, draft),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::tests::temp_root;
+
+    #[test]
+    fn problems_are_counted_apart_from_failures() {
+        let results = [
+            json!({ "file": "a.png", "spec_errors": [], "construction": [] }),
+            json!({ "file": "b.png", "spec_errors": ["part 2: link 99"], "construction": [] }),
+            json!({ "file": "c.png", "spec_errors": [], "construction": ["part 3 floats"] }),
+            json!({ "file": "d.png", "spec_errors": "not reported: the page did not finish; check the image" }),
+            json!({ "error": "the browser did not finish within 60 s" }),
+            json!({ "file": "e.png", "kept": "approved designs are never re-rendered" }),
+        ];
+        assert_eq!(problem_count(&results), 3);
+    }
+
+    #[test]
+    fn an_approval_during_a_render_keeps_the_image() {
+        let root = temp_root("render-approved");
+        let (dir, _) = project::create(&root, "R", "en", None).unwrap();
+        project::new_round(&dir, "", None).unwrap();
+        crate::fsx::write_atomic(&ids::concept_path(&dir, "R1-01").unwrap(), b"{}").unwrap();
+        let rdir = ids::round_dir(&dir, 1).join("renders");
+        let file = rdir.join("R1-01-front.png");
+        let tmp = rdir.join(".R1-01-front.tmp.png");
+        std::fs::write(&file, b"first").unwrap();
+        // Not approved: a new render replaces the image.
+        std::fs::write(&tmp, b"second").unwrap();
+        assert!(replace_image(&dir, "R1-01", &tmp, &file).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), b"second");
+        // The render started, then the user approved: the approved image stays.
+        std::fs::write(&tmp, b"third").unwrap();
+        project::decide(&dir, "R1-01", true, "gallery", "").unwrap();
+        assert!(!replace_image(&dir, "R1-01", &tmp, &file).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), b"second");
+        assert!(!tmp.exists());
+        // A view the approved concept does not have yet may still be drawn.
+        let side = rdir.join("R1-01-side.png");
+        std::fs::write(&tmp, b"side").unwrap();
+        assert!(replace_image(&dir, "R1-01", &tmp, &side).unwrap());
+    }
+
+    #[test]
+    fn only_a_complete_report_records_a_check() {
+        let root = temp_root("render-record");
+        let (dir, _) = project::create(&root, "R", "en", None).unwrap();
+        let draft = json!({ "model": { "layout": "pendant", "parts": [] } });
+        let checks = || -> serde_json::Map<String, Value> {
+            crate::fsx::read_json(&dir.join(crate::concepts::CHECKS_FILE)).unwrap_or_default()
+        };
+        // The browser failed: nothing known.
+        record_preview(&dir, &draft, &json!({ "error": "no screenshot" })).unwrap();
+        // The page never reported.
+        record_preview(
+            &dir,
+            &draft,
+            &json!({ "file": "a.png", "spec_errors": "not reported" }),
+        )
+        .unwrap();
+        assert!(checks().is_empty());
+        record_preview(
+            &dir,
+            &draft,
+            &json!({ "file": "a.png", "spec_errors": ["link 99"], "construction": [] }),
+        )
+        .unwrap();
+        let all = checks();
+        let rec = &all[&crate::concepts::model_key(&draft)];
+        assert_eq!(rec["spec_errors"], json!(["link 99"]));
+        assert_eq!(rec["construction"], json!([]));
+        // The page failed before the construction check (errors, no list): not a clean check,
+        // and the earlier one is dropped.
+        record_preview(
+            &dir,
+            &draft,
+            &json!({ "file": "a.png", "spec_errors": ["TypeError"], "construction": null }),
+        )
+        .unwrap();
+        assert!(checks().is_empty());
+    }
+
+    #[test]
+    fn a_report_without_a_construction_list_is_not_a_pass() {
+        use std::io::{Read, Write};
+        let root = temp_root("render-report");
+        let (dir, p) = project::create(&root, "R", "en", None).unwrap();
+        let ctx = Arc::new(server::Ctx {
+            dir,
+            project_id: p.id,
+            drafts: Vec::new(),
+            reports: Mutex::new(HashMap::new()),
+            showcase: Mutex::new(HashMap::new()),
+        });
+        let running = server::start(Arc::clone(&ctx), 0).unwrap();
+        let post = |body: Value| {
+            let body = body.to_string();
+            let port = running.port;
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let head = format!(
+                "POST /api/render-report HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            s.write_all(head.as_bytes()).unwrap();
+            s.write_all(body.as_bytes()).unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        };
+        post(json!({ "concept": "draft-0", "view": "front", "errors": ["TypeError: x"] }));
+        post(json!({ "concept": "draft-1", "view": "front", "errors": [], "construction": [] }));
+        post(
+            json!({ "concept": "draft-2", "view": "front", "errors": [], "construction": "none" }),
+        );
+        let reports = ctx.reports.lock().unwrap().clone();
+        running.stop();
+        assert_eq!(reports["draft-0/front"]["errors"], json!(["TypeError: x"]));
+        assert!(reports["draft-0/front"]["construction"].is_null());
+        assert_eq!(reports["draft-1/front"]["construction"], json!([]));
+        assert!(reports["draft-2/front"]["construction"].is_null());
+        // And the draft whose page failed gets no check recorded.
+        let draft = json!({ "model": { "layout": "pendant", "parts": [] } });
+        let r = &reports["draft-0/front"];
+        let result = json!({ "file": "a.png", "spec_errors": r["errors"], "construction": r["construction"] });
+        record_preview(&ctx.dir, &draft, &result).unwrap();
+        assert!(!ctx.dir.join(crate::concepts::CHECKS_FILE).exists());
+    }
 }

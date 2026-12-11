@@ -103,6 +103,22 @@ pub fn parse_source_id(id: &str) -> Option<u32> {
     n.parse().ok().filter(|v| *v > 0)
 }
 
+/// The name a source photo is stored under: 16 hexadecimal digits of its hash and its format.
+pub fn valid_source_file(name: &str) -> bool {
+    name.split_once('.').is_some_and(|(stem, ext)| {
+        stem.len() == 16
+            && stem
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && ["png", "jpg", "webp"].contains(&ext)
+    })
+}
+
+/// The cut-out of a stone source.
+pub fn cutout_name(source_id: &str) -> String {
+    format!("{source_id}-cutout.png")
+}
+
 pub fn round_dir(project: &Path, round: u32) -> PathBuf {
     project.join("rounds").join(round.to_string())
 }
@@ -166,5 +182,20 @@ mod tests {
         assert_eq!(parse_source_id("S0"), None);
         assert_eq!(parse_source_id("S1a"), None);
         assert_eq!(parse_source_id("1"), None);
+        assert_eq!(parse_source_id("../S1"), None);
+        assert!(valid_source_file("1140e87d2d220419.png"));
+        assert!(valid_source_file("64ef10213f710494.jpg"));
+        for bad in [
+            "../../secret.txt",
+            "1140e87d2d220419.txt",
+            "1140E87D2D220419.png",
+            "1140e87d2d22041.png",
+            "1140e87d2d220419.png.png",
+            "/etc/passwd",
+            "",
+        ] {
+            assert!(!valid_source_file(bad), "{bad}");
+        }
+        assert_eq!(cutout_name("S3"), "S3-cutout.png");
     }
 }

@@ -7,58 +7,130 @@ use crate::clock;
 use crate::error::{fail, JdwError, Result};
 use crate::fsx;
 use crate::ids;
+use crate::lock;
 use crate::project;
 use crate::sources;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-/// File in which `jdw preview` records the construction check of each draft model it rendered.
+/// File in which `jdw preview` records the checks of each draft model it rendered.
 pub const CHECKS_FILE: &str = "drafts/previews/checks.json";
 
-/// Content key of a draft's model: the construction check depends on the model only.
+/// How many checks the file keeps: plenty for a session.
+const CHECKS_KEPT: usize = 500;
+
+/// Identifies the renderer that ran a check: the crate version and the content of every renderer
+/// file, so a pass from an older renderer is not trusted by a newer one.
+pub fn renderer_stamp() -> &'static str {
+    static STAMP: OnceLock<String> = OnceLock::new();
+    STAMP.get_or_init(|| {
+        let mut h = Sha256::new();
+        for path in assets::paths().filter(|p| p.starts_with("renderer/")) {
+            h.update(path.as_bytes());
+            h.update([0]);
+            h.update(Sha256::digest(assets::get(path).unwrap_or_default()));
+        }
+        format!("{}-{:x}", env!("CARGO_PKG_VERSION"), h.finalize())
+    })
+}
+
+fn key_for(stamp: &str, v: &Value) -> String {
+    let mut h = Sha256::new();
+    h.update(stamp.as_bytes());
+    h.update([0]);
+    h.update(v["model"].to_string().as_bytes());
+    format!("{:x}", h.finalize())
+}
+
+/// Content key of a draft's model under this renderer: the checks depend on these two only.
 pub fn model_key(v: &Value) -> String {
-    format!("{:x}", Sha256::digest(v["model"].to_string().as_bytes()))
+    key_for(renderer_stamp(), v)
 }
 
-/// Records the construction problems the renderer found for a draft model.
-pub fn record_check(dir: &Path, v: &Value, problems: &[String]) -> Result<()> {
+fn read_checks(dir: &Path) -> Map<String, Value> {
     let path = dir.join(CHECKS_FILE);
-    let mut all: Map<String, Value> = if path.is_file() {
+    if path.is_file() {
         fsx::read_json(&path).unwrap_or_default()
     } else {
         Map::new()
-    };
-    all.insert(model_key(v), json!(problems));
-    // Keep the file small: the newest 500 checks are plenty for a session.
-    while all.len() > 500 {
-        let Some(k) = all.keys().next().cloned() else {
-            break;
-        };
-        all.remove(&k);
     }
-    fsx::write_json(&path, &Value::Object(all))
 }
 
-/// The construction problems recorded for this model, or an error when it was never previewed.
-fn construction_of(dir: &Path, v: &Value) -> std::result::Result<Vec<String>, String> {
-    let path = dir.join(CHECKS_FILE);
-    let all: Map<String, Value> = if path.is_file() {
-        fsx::read_json(&path).unwrap_or_default()
-    } else {
-        Map::new()
-    };
-    match all.get(&model_key(v)).and_then(Value::as_array) {
-        Some(list) => Ok(list
-            .iter()
-            .filter_map(|e| e.as_str().map(str::to_string))
-            .collect()),
-        None => Err(
-            "not previewed: run `jdw preview` on it first (the construction check runs there)"
-                .into(),
-        ),
+/// Drops the oldest checks beyond the cap; the newest (highest seq) always stay. Records of the
+/// old shape have no seq and go first.
+fn evict(all: &mut Map<String, Value>, keep: usize) {
+    if all.len() <= keep {
+        return;
     }
+    let mut by_age: Vec<(u64, String)> = all
+        .iter()
+        .map(|(k, v)| (v["seq"].as_u64().unwrap_or(0), k.clone()))
+        .collect();
+    by_age.sort();
+    for (_, k) in by_age.iter().take(all.len() - keep) {
+        all.remove(k);
+    }
+}
+
+/// Records what the renderer found for a draft model: construction problems and spec errors.
+pub fn record_check(
+    dir: &Path,
+    v: &Value,
+    construction: &[String],
+    spec_errors: &[String],
+) -> Result<()> {
+    let _lock = lock::project(dir)?;
+    let mut all = read_checks(dir);
+    let seq = all
+        .values()
+        .filter_map(|c| c["seq"].as_u64())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    all.insert(
+        model_key(v),
+        json!({ "seq": seq, "construction": construction, "spec_errors": spec_errors }),
+    );
+    evict(&mut all, CHECKS_KEPT);
+    fsx::write_json(&dir.join(CHECKS_FILE), &Value::Object(all))
+}
+
+/// Forgets the check of a draft model: its page failed before the construction check ran, so an
+/// earlier pass says nothing about it.
+pub fn forget_check(dir: &Path, v: &Value) -> Result<()> {
+    let _lock = lock::project(dir)?;
+    let mut all = read_checks(dir);
+    if all.remove(&model_key(v)).is_none() {
+        return Ok(());
+    }
+    fsx::write_json(&dir.join(CHECKS_FILE), &Value::Object(all))
+}
+
+/// The problems recorded for this model (construction problems, then spec errors), or an error
+/// when this renderer never previewed it. Records written before spec errors were kept (a bare
+/// list) count as not previewed.
+fn checked(dir: &Path, v: &Value) -> std::result::Result<Vec<String>, String> {
+    let all = read_checks(dir);
+    let texts = |x: &Value, label: &str| -> Option<Vec<String>> {
+        Some(
+            x.as_array()?
+                .iter()
+                .filter_map(|e| e.as_str().map(|e| format!("{label}: {e}")))
+                .collect(),
+        )
+    };
+    let found = all.get(&model_key(v)).and_then(|c| {
+        let mut list = texts(&c["construction"], "construction")?;
+        list.extend(texts(&c["spec_errors"], "spec error")?);
+        Some(list)
+    });
+    found.ok_or_else(|| {
+        "not previewed: run `jdw preview` on it first (the construction and spec checks run there)"
+            .into()
+    })
 }
 
 pub struct Catalog {
@@ -265,6 +337,7 @@ pub fn validate(
     }
     let mut ids_seen = BTreeSet::new();
     let mut stones_seen = BTreeSet::new();
+    let mut photo_stone = false;
     for (i, p) in parts.iter().enumerate() {
         let path = format!("model.parts[{i}]");
         let Some(po) = p.as_object() else {
@@ -278,6 +351,7 @@ pub fn validate(
                 cat.parts.iter().cloned().collect::<Vec<_>>().join(", ")
             ));
         }
+        photo_stone |= cat.stone_parts.contains(ty) && uses_photo(p);
         if let Some(id) = po.get("id") {
             match id.as_str() {
                 Some(s) if !s.is_empty() && s.len() <= 40 && ids_seen.insert(s.to_string()) => {
@@ -302,7 +376,71 @@ pub fn validate(
         }
         check_numbers(p, &path, &mut errors);
     }
+    // A simulated stone is never labelled as the user's own.
+    if c.get("preservation").and_then(Value::as_str) == Some("strict") && !photo_stone {
+        errors.push(
+            "preservation: strict needs a stone part that uses a photo source ({\"photo\": \"S1\"}); with simulated stones use creative"
+                .to_string(),
+        );
+    }
     errors
+}
+
+fn uses_photo(part: &Value) -> bool {
+    part["material"]["photo"].is_string()
+}
+
+/// The label a concept gets when it gives none: strict when a stone part shows a photo source.
+fn default_preservation(concept: &Value, cat: &Catalog) -> &'static str {
+    let photo_stone = concept["model"]["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|p| cat.stone_parts.contains(p["type"].as_str().unwrap_or("")) && uses_photo(p));
+    if photo_stone {
+        "strict"
+    } else {
+        "creative"
+    }
+}
+
+/// The concept as it is stored, without what `add` assigns: the defaults filled in, no id, round
+/// or creation time.
+fn stored_form(concept: &Value, cat: &Catalog) -> Value {
+    let mut v = concept.clone();
+    let label = default_preservation(concept, cat);
+    if let Some(o) = v.as_object_mut() {
+        for k in ["id", "round", "created"] {
+            o.remove(k);
+        }
+        o.entry("preservation").or_insert(json!(label));
+        o.entry("parents").or_insert(json!([]));
+    }
+    v
+}
+
+/// Two drafts with the same content key are the same design.
+fn content_key(concept: &Value, cat: &Catalog) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(stored_form(concept, cat).to_string().as_bytes())
+    )
+}
+
+/// Concept numbers that have a file in the round's folder, listed in round.json or not.
+fn numbers_on_disk(dir: &Path, round_n: u32) -> BTreeSet<u32> {
+    std::fs::read_dir(ids::round_dir(dir, round_n).join("concepts"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            match ids::parse_concept_id(name.strip_suffix(".json")?) {
+                Some((r, n)) if r == round_n => Some(n),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 fn known_concepts(dir: &Path) -> BTreeSet<String> {
@@ -342,12 +480,33 @@ pub fn check_file(dir: &Path, f: &Path) -> Result<Value> {
     }
 }
 
-/// Validates every file first; writes nothing unless all are valid.
-pub fn add(dir: &Path, round_n: u32, files: &[std::path::PathBuf]) -> Result<Vec<String>> {
+/// Validates every file first; writes nothing unless all are valid. Holds the project's lock from
+/// reading the round to listing the new concepts in it.
+pub fn add(dir: &Path, round_n: u32, files: &[PathBuf]) -> Result<Vec<String>> {
+    let _lock = lock::project(dir)?;
+    add_with(dir, round_n, files, &|path, v| {
+        let mut text = serde_json::to_string_pretty(v)?;
+        text.push('\n');
+        fsx::write_new(path, text.as_bytes())
+    })
+}
+
+type Writer<'a> = &'a dyn Fn(&Path, &Value) -> Result<bool>;
+
+fn add_with(dir: &Path, round_n: u32, files: &[PathBuf], write: Writer) -> Result<Vec<String>> {
     let mut round = project::load_round(dir, round_n)?;
     let cat = catalog()?;
     let stones = stone_source_ids(dir)?;
     let known = known_concepts(dir);
+    let on_disk = numbers_on_disk(dir, round_n);
+    // Content of the concepts already in the round, to refuse the same design twice.
+    let mut seen: BTreeMap<String, String> = BTreeMap::new();
+    for n in &on_disk {
+        let id = ids::concept_id(round_n, *n);
+        if let Ok(c) = load(dir, &id) {
+            seen.insert(content_key(&c, &cat), id);
+        }
+    }
     let mut parsed = Vec::new();
     let mut problems = Vec::new();
     for f in files {
@@ -356,15 +515,24 @@ pub fn add(dir: &Path, round_n: u32, files: &[std::path::PathBuf]) -> Result<Vec
             Ok(v) => {
                 let mut errs = validate(&v, &cat, &stones, &known);
                 if errs.is_empty() {
-                    match construction_of(dir, &v) {
-                        Ok(list) => {
-                            errs.extend(list.into_iter().map(|e| format!("construction: {e}")))
-                        }
+                    match checked(dir, &v) {
+                        Ok(list) => errs.extend(list),
                         Err(e) => errs.push(e),
                     }
                 }
                 if errs.is_empty() {
-                    parsed.push(v);
+                    let key = content_key(&v, &cat);
+                    match seen.get(&key) {
+                        Some(same) => errs.push(format!(
+                            "identical to {same}; a design is added once (change it, or refine {same} into a new concept)"
+                        )),
+                        None => {
+                            seen.insert(key, f.display().to_string());
+                        }
+                    }
+                }
+                if errs.is_empty() {
+                    parsed.push((f, v));
                 } else {
                     problems.push(format!("{}:\n    {}", f.display(), errs.join("\n    ")));
                 }
@@ -378,44 +546,88 @@ pub fn add(dir: &Path, round_n: u32, files: &[std::path::PathBuf]) -> Result<Vec
             problems.join("\n  ")
         )));
     }
-    let mut added = Vec::new();
-    let mut next = round
+    // After the highest id the round lists or has on disk: a file left unlisted keeps its id.
+    let first = round
         .concepts
         .iter()
         .filter_map(|c| ids::parse_concept_id(c).map(|(_, n)| n))
+        .chain(on_disk)
         .max()
-        .unwrap_or(0);
-    for mut v in parsed {
-        next += 1;
-        if next > 999 {
-            return fail("a round holds at most 999 concepts");
-        }
-        let id = ids::concept_id(round_n, next);
+        .unwrap_or(0)
+        + 1;
+    if first as usize + parsed.len() > 1000 {
+        return fail("no concept was added: a round holds at most 999 concepts");
+    }
+    // Every concept file first, then the round once, then the history.
+    let mut added: Vec<(String, Value)> = Vec::new();
+    let mut failure = None;
+    for (i, (f, v)) in parsed.iter().enumerate() {
+        let id = ids::concept_id(round_n, first + i as u32);
+        let mut v = stored_form(v, &cat);
         if let Some(o) = v.as_object_mut() {
             o.insert("id".into(), json!(id));
             o.insert("round".into(), json!(round_n));
             o.insert("created".into(), json!(clock::now()));
-            o.entry("preservation").or_insert(json!("creative"));
-            o.entry("parents").or_insert(json!([]));
         }
-        let path = ids::concept_path(dir, &id)
-            .ok_or_else(|| JdwError::new(format!("bad concept id {id}")))?;
-        if path.exists() {
-            return fail(format!(
-                "{id} already exists; concepts are never overwritten"
-            ));
+        let written = ids::concept_path(dir, &id)
+            .ok_or_else(|| JdwError::new(format!("bad concept id {id}")))
+            .and_then(|path| write(&path, &v))
+            .and_then(|new| {
+                if new {
+                    Ok(())
+                } else {
+                    fail(format!(
+                        "{id} already exists; concepts are never overwritten"
+                    ))
+                }
+            });
+        match written {
+            Ok(()) => added.push((id, v)),
+            Err(e) => {
+                let rest: Vec<String> = parsed[i..]
+                    .iter()
+                    .map(|(f, _)| f.display().to_string())
+                    .collect();
+                failure = Some(format!(
+                    "not added: {} ({}: {})",
+                    rest.join(", "),
+                    f.display(),
+                    e.message
+                ));
+                break;
+            }
         }
-        fsx::write_json(&path, &v)?;
-        round.concepts.push(id.clone());
-        project::save_round(dir, &round)?;
-        project::log(
-            dir,
-            "concept-added",
-            json!({ "concept": id, "round": round_n, "parents": v["parents"] }),
-        )?;
-        added.push(id);
     }
-    Ok(added)
+    let ids_added: Vec<String> = added.iter().map(|(id, _)| id.clone()).collect();
+    if !added.is_empty() {
+        round.concepts.extend(ids_added.iter().cloned());
+        if let Err(e) = project::save_round(dir, &round) {
+            return Err(JdwError::new(format!(
+                "the concept files {} were written but round {round_n} could not be updated ({}); they are not listed in the round and their ids will not be used again{}",
+                ids_added.join(", "),
+                e.message,
+                failure.map(|f| format!("; {f}")).unwrap_or_default()
+            )));
+        }
+        for (id, v) in &added {
+            let logged = project::log(
+                dir,
+                "concept-added",
+                json!({ "concept": id, "round": round_n, "parents": v["parents"] }),
+            );
+            if let Err(e) = logged {
+                failure.get_or_insert(format!("the history could not be written: {}", e.message));
+            }
+        }
+    }
+    match failure {
+        None => Ok(ids_added),
+        Some(f) if ids_added.is_empty() => Err(JdwError::new(format!("no concept was added; {f}"))),
+        Some(f) => Err(JdwError::new(format!(
+            "added {} to round {round_n}; {f}",
+            ids_added.join(", ")
+        ))),
+    }
 }
 
 pub fn load(dir: &Path, id: &str) -> Result<Value> {
@@ -481,11 +693,26 @@ mod tests {
             .any(|e| e.contains("R1-09")));
     }
 
-    #[test]
-    fn add_is_all_or_nothing_and_never_overwrites() {
-        let root = temp_root("concepts");
+    /// A valid draft that differs from `good()` by its name, previewed without problems.
+    fn draft(root: &Path, dir: &Path, name: &str) -> PathBuf {
+        let mut v = good();
+        v["name"] = json!(name);
+        record_check(dir, &v, &[], &[]).unwrap();
+        let f = root.join(format!("{name}.json"));
+        std::fs::write(&f, v.to_string()).unwrap();
+        f
+    }
+
+    fn project_with_round(name: &str) -> (PathBuf, PathBuf) {
+        let root = temp_root(name);
         let (dir, _) = project::create(&root, "C", "en", None).unwrap();
         project::new_round(&dir, "", None).unwrap();
+        (root, dir)
+    }
+
+    #[test]
+    fn add_is_all_or_nothing_and_never_overwrites() {
+        let (root, dir) = project_with_round("concepts");
         let ok = root.join("a.json");
         std::fs::write(&ok, good().to_string()).unwrap();
         let mut b = good();
@@ -495,21 +722,268 @@ mod tests {
         // Never previewed: refused.
         let err = add(&dir, 1, std::slice::from_ref(&ok)).unwrap_err();
         assert!(err.message.contains("not previewed"), "{}", err.message);
-        record_check(&dir, &good(), &[]).unwrap();
+        record_check(&dir, &good(), &[], &[]).unwrap();
         assert!(add(&dir, 1, &[ok.clone(), bad]).is_err());
         assert!(project::load_round(&dir, 1).unwrap().concepts.is_empty());
-        let added = add(&dir, 1, &[ok.clone(), ok.clone()]).unwrap();
+        let other = draft(&root, &dir, "Other");
+        let added = add(&dir, 1, &[ok.clone(), other]).unwrap();
         assert_eq!(added, vec!["R1-01", "R1-02"]);
-        assert_eq!(add(&dir, 1, &[ok]).unwrap(), vec!["R1-03"]);
+        let third = draft(&root, &dir, "Third");
+        assert_eq!(add(&dir, 1, &[third]).unwrap(), vec!["R1-03"]);
         assert_eq!(load(&dir, "R1-02").unwrap()["id"], "R1-02");
         assert!(load(&dir, "../x").is_err());
     }
 
     #[test]
-    fn add_refuses_construction_problems() {
-        let root = temp_root("construction");
-        let (dir, _) = project::create(&root, "C", "en", None).unwrap();
+    fn add_refuses_a_duplicate() {
+        let (root, dir) = project_with_round("concepts-dup");
+        let a = draft(&root, &dir, "A");
+        // Twice in one command.
+        let err = add(&dir, 1, &[a.clone(), a.clone()]).unwrap_err();
+        assert!(err.message.contains("identical to"), "{}", err.message);
+        assert!(project::load_round(&dir, 1).unwrap().concepts.is_empty());
+        assert_eq!(
+            add(&dir, 1, std::slice::from_ref(&a)).unwrap(),
+            vec!["R1-01"]
+        );
+        // Again later, also with the stored defaults spelled out and another key order.
+        let err = add(&dir, 1, std::slice::from_ref(&a)).unwrap_err();
+        assert!(
+            err.message.contains("identical to R1-01"),
+            "{}",
+            err.message
+        );
+        let mut spelled = load(&dir, "R1-01").unwrap();
+        spelled["id"] = json!("draft");
+        let f = root.join("spelled.json");
+        std::fs::write(&f, serde_json::to_string_pretty(&spelled).unwrap()).unwrap();
+        let err = add(&dir, 1, &[f]).unwrap_err();
+        assert!(
+            err.message.contains("identical to R1-01"),
+            "{}",
+            err.message
+        );
+        assert_eq!(
+            project::load_round(&dir, 1).unwrap().concepts,
+            vec!["R1-01"]
+        );
+        // The same design in another round is allowed (a round may repeat an earlier idea).
         project::new_round(&dir, "", None).unwrap();
+        assert_eq!(add(&dir, 2, &[a]).unwrap(), vec!["R2-01"]);
+    }
+
+    #[test]
+    fn add_numbers_after_files_not_listed_in_the_round() {
+        let (root, dir) = project_with_round("concepts-orphan");
+        let a = draft(&root, &dir, "A");
+        assert_eq!(add(&dir, 1, &[a]).unwrap(), vec!["R1-01"]);
+        // A file left by a command that stopped before it listed the concept.
+        let orphan = ids::concept_path(&dir, "R1-03").unwrap();
+        std::fs::write(&orphan, b"{\"left\": true}").unwrap();
+        let b = draft(&root, &dir, "B");
+        assert_eq!(add(&dir, 1, &[b]).unwrap(), vec!["R1-04"]);
+        assert_eq!(std::fs::read(&orphan).unwrap(), b"{\"left\": true}");
+        assert_eq!(
+            project::load_round(&dir, 1).unwrap().concepts,
+            vec!["R1-01", "R1-04"]
+        );
+    }
+
+    #[test]
+    fn a_failure_part_way_says_what_was_added() {
+        let (root, dir) = project_with_round("concepts-partial");
+        let files = [
+            draft(&root, &dir, "A"),
+            draft(&root, &dir, "B"),
+            draft(&root, &dir, "C"),
+        ];
+        let err = add_with(&dir, 1, &files, &|path, v| {
+            if path.ends_with("R1-02.json") {
+                return fail("disk full");
+            }
+            fsx::write_json(path, v).map(|()| true)
+        })
+        .unwrap_err();
+        let m = &err.message;
+        assert!(m.starts_with("added R1-01 to round 1; not added: "), "{m}");
+        assert!(
+            m.contains("B.json") && m.contains("C.json") && m.contains("disk full"),
+            "{m}"
+        );
+        assert!(!m.contains("A.json"), "{m}");
+        assert_eq!(
+            project::load_round(&dir, 1).unwrap().concepts,
+            vec!["R1-01"]
+        );
+        assert!(!ids::concept_path(&dir, "R1-03").unwrap().exists());
+        let events = project::events(&dir).0;
+        let n = events
+            .iter()
+            .filter(|e| e["kind"] == "concept-added")
+            .count();
+        assert_eq!(n, 1);
+        // Nothing written at all: said so.
+        let err = add_with(&dir, 1, &files[1..], &|_, _| fail("disk full")).unwrap_err();
+        assert!(
+            err.message.starts_with("no concept was added; "),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn parallel_adds_get_their_own_ids() {
+        let (root, dir) = project_with_round("concepts-parallel");
+        let files: Vec<PathBuf> = (0..6)
+            .map(|i| draft(&root, &dir, &format!("P{i}")))
+            .collect();
+        let mut got: Vec<String> = std::thread::scope(|s| {
+            let handles: Vec<_> = files
+                .iter()
+                .map(|f| {
+                    let dir = &dir;
+                    s.spawn(move || add(dir, 1, std::slice::from_ref(f)).unwrap())
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
+        });
+        got.sort();
+        let want: Vec<String> = (1..=6).map(|n| ids::concept_id(1, n)).collect();
+        assert_eq!(got, want);
+        let mut listed = project::load_round(&dir, 1).unwrap().concepts;
+        listed.sort();
+        assert_eq!(listed, want);
+    }
+
+    #[test]
+    fn add_refuses_spec_errors_from_the_preview() {
+        let (root, dir) = project_with_round("concepts-spec");
+        let f = root.join("a.json");
+        std::fs::write(&f, good().to_string()).unwrap();
+        let spec = ["part 2 (chain): link must be from 1 to 12 mm, got 99".to_string()];
+        record_check(&dir, &good(), &[], &spec).unwrap();
+        let err = add(&dir, 1, std::slice::from_ref(&f)).unwrap_err();
+        assert!(
+            err.message.contains("spec error: part 2 (chain)"),
+            "{}",
+            err.message
+        );
+        assert!(project::load_round(&dir, 1).unwrap().concepts.is_empty());
+        // A later clean preview of the same model replaces the record.
+        record_check(&dir, &good(), &[], &[]).unwrap();
+        assert_eq!(add(&dir, 1, &[f]).unwrap(), vec!["R1-01"]);
+    }
+
+    #[test]
+    fn old_and_foreign_check_records_do_not_count() {
+        let (root, dir) = project_with_round("concepts-oldchecks");
+        let f = root.join("a.json");
+        std::fs::write(&f, good().to_string()).unwrap();
+        let path = dir.join(CHECKS_FILE);
+        let not_previewed = |what: &str| {
+            let err = add(&dir, 1, std::slice::from_ref(&f)).unwrap_err();
+            assert!(
+                err.message.contains("not previewed"),
+                "{what}: {}",
+                err.message
+            );
+        };
+        // 0.2.0 shape: a bare list of construction problems, no spec errors.
+        fsx::write_json(&path, &json!({ model_key(&good()): [] })).unwrap();
+        not_previewed("old shape");
+        // A pass recorded by another renderer.
+        let other = key_for("0.1.0-other", &good());
+        assert_ne!(other, model_key(&good()));
+        fsx::write_json(
+            &path,
+            &json!({ other: { "seq": 1, "construction": [], "spec_errors": [] } }),
+        )
+        .unwrap();
+        not_previewed("other renderer");
+        // The page failed before the construction check: an earlier pass is forgotten.
+        record_check(&dir, &good(), &[], &[]).unwrap();
+        forget_check(&dir, &good()).unwrap();
+        not_previewed("forgotten");
+        // A damaged file is not a pass either.
+        std::fs::write(&path, b"{ broken").unwrap();
+        not_previewed("damaged");
+    }
+
+    #[test]
+    fn checks_are_evicted_oldest_first_never_the_new_one() {
+        let dir = temp_root("concepts-evict");
+        let model = |i: usize| json!({ "model": { "layout": "pendant", "n": i } });
+        // A full file, oldest first.
+        let full: Map<String, Value> = (0..CHECKS_KEPT)
+            .map(|i| {
+                let rec = json!({ "seq": i + 1, "construction": [], "spec_errors": [] });
+                (model_key(&model(i)), rec)
+            })
+            .collect();
+        fsx::write_json(&dir.join(CHECKS_FILE), &Value::Object(full)).unwrap();
+        for i in CHECKS_KEPT..CHECKS_KEPT + 20 {
+            record_check(&dir, &model(i), &[], &[]).unwrap();
+            // The check just written is always there, whatever its key sorts as.
+            assert!(checked(&dir, &model(i)).is_ok(), "{i}");
+        }
+        assert_eq!(read_checks(&dir).len(), CHECKS_KEPT);
+        for i in 0..20 {
+            assert!(checked(&dir, &model(i)).is_err(), "{i} is among the oldest");
+        }
+        assert!(checked(&dir, &model(20)).is_ok());
+        // Old-shape records are dropped before any dated one.
+        let mut all = read_checks(&dir);
+        all.insert("0000-old".into(), json!([]));
+        evict(&mut all, CHECKS_KEPT);
+        assert!(!all.contains_key("0000-old"));
+        assert!(checked(&dir, &model(20)).is_ok());
+    }
+
+    #[test]
+    fn the_renderer_stamp_names_version_and_content() {
+        let stamp = renderer_stamp();
+        assert!(stamp.starts_with(concat!(env!("CARGO_PKG_VERSION"), "-")));
+        assert_eq!(stamp.len(), env!("CARGO_PKG_VERSION").len() + 1 + 64);
+    }
+
+    #[test]
+    fn preservation_follows_the_stone() {
+        let cat = catalog().unwrap();
+        let none = BTreeSet::new();
+        let stones: BTreeSet<String> = ["S1".to_string()].into();
+        let mut photo = good();
+        photo["model"]["parts"][0]["material"] = json!({ "photo": "S1" });
+        // No label: derived from the stones.
+        assert_eq!(stored_form(&photo, &cat)["preservation"], "strict");
+        assert_eq!(stored_form(&good(), &cat)["preservation"], "creative");
+        // strict without a photo stone is refused; a photo on a part that is not a stone is not one.
+        let mut wrong = good();
+        wrong["preservation"] = json!("strict");
+        let errs = validate(&wrong, &cat, &none, &none);
+        assert!(
+            errs.iter().any(|e| e.contains("strict needs a stone part")),
+            "{errs:?}"
+        );
+        wrong["model"]["parts"][1]["material"] = json!({ "photo": "S1" });
+        let errs = validate(&wrong, &cat, &stones, &none);
+        assert!(
+            errs.iter().any(|e| e.contains("strict needs a stone part")),
+            "{errs:?}"
+        );
+        // strict with a photo stone, and an explicit creative with one, are both accepted and kept.
+        photo["preservation"] = json!("strict");
+        assert!(validate(&photo, &cat, &stones, &none).is_empty());
+        photo["preservation"] = json!("creative");
+        assert!(validate(&photo, &cat, &stones, &none).is_empty());
+        assert_eq!(stored_form(&photo, &cat)["preservation"], "creative");
+    }
+
+    #[test]
+    fn add_refuses_construction_problems() {
+        let (root, dir) = project_with_round("construction");
         let mut floating = good();
         floating["model"]["parts"][1] = json!({ "type": "granules", "around": "s", "offset": 1.2 });
         let f = root.join("f.json");
@@ -518,6 +992,7 @@ mod tests {
             &dir,
             &floating,
             &["part 2 (granules): does not touch the piece (0.75 mm from the piece)".into()],
+            &[],
         )
         .unwrap();
         let err = add(&dir, 1, &[f]).unwrap_err();

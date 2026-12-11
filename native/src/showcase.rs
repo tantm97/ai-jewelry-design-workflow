@@ -8,6 +8,7 @@ use crate::concepts;
 use crate::error::{fail, JdwError, Result};
 use crate::fsx;
 use crate::ids;
+use crate::lock;
 use crate::project;
 use crate::server;
 use serde::{Deserialize, Serialize};
@@ -89,6 +90,21 @@ pub fn record(dir: &Path, concept: &str, scene: &str) -> Option<Record> {
         .as_deref()
         .is_none_or(|f| parse_file_name(f).as_deref() == Some(concept));
     (rec.concept == concept && rec.scene == scene && file_ok).then_some(rec)
+}
+
+/// Marks the record in this file as failed when it still says queued or running: the command that
+/// wrote it was stopped. Called by the watchdog; a file that is not a status record is left alone.
+pub fn mark_interrupted(path: &Path) {
+    let Ok(mut rec) = fsx::read_json::<Record>(path) else {
+        return;
+    };
+    if rec.unfinished() {
+        rec.state = "failed".into();
+        rec.beat = unix_now();
+        rec.error =
+            Some("interrupted: the command was stopped before this image was finished".into());
+        let _ = fsx::write_json(path, &rec);
+    }
 }
 
 /// The status records of one command. Dropping it marks what was not finished as failed. A record
@@ -257,24 +273,37 @@ pub fn parse_file_name(name: &str) -> Option<String> {
     })
 }
 
-/// Showcase image file names of a concept, oldest first.
+/// Showcase image file names of a concept, oldest first by the `created` time recorded in the
+/// file beside each image (file times change when a project is copied or restored). An image
+/// without a readable record is placed by its file time.
 pub fn files_of(dir: &Path, id: &str) -> Vec<String> {
     let Some((r, _)) = ids::parse_concept_id(id) else {
         return Vec::new();
     };
     let sdir = ids::round_dir(dir, r).join("showcase");
-    let mut out: Vec<(std::time::SystemTime, String)> = std::fs::read_dir(&sdir)
+    let mut out: Vec<(String, String)> = std::fs::read_dir(&sdir)
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
             (parse_file_name(&name).as_deref() == Some(id)).then(|| {
-                let t = e
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .unwrap_or(UNIX_EPOCH);
-                (t, name)
+                let recorded = fsx::read_json::<Value>(&e.path().with_extension("json"))
+                    .ok()
+                    .and_then(|v| v["created"].as_str().map(str::to_string))
+                    .filter(|c| c.len() == 20 && c.ends_with('Z'));
+                let created = recorded.unwrap_or_else(|| {
+                    let secs = e
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let (y, mo, d, h, mi, s) = clock::civil(secs);
+                    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+                });
+                (created, name)
             })
         })
         .collect();
@@ -294,6 +323,36 @@ pub fn free_name(dir: &Path, id: &str, scene: &str) -> PathBuf {
         .unwrap_or(first)
 }
 
+/// Saves an image under the first free name, holding the project's lock and creating the file
+/// only if it does not exist: two commands that finish together never share or replace a file.
+fn save_image(
+    project: &Path,
+    out_dir: &Path,
+    id: &str,
+    scene: &str,
+    png: &[u8],
+) -> Result<PathBuf> {
+    let _lock = lock::project(project)?;
+    for _ in 0..10_000 {
+        let file = free_name(out_dir, id, scene);
+        if fsx::write_new(&file, png)? {
+            return Ok(file);
+        }
+    }
+    fail(format!("no free file name for {id} in {scene}"))
+}
+
+/// The label written with an image: the concept's own. `strict` is only repeated when a stone
+/// really shows a photo source; a concept without a label (written outside `jdw`) gets the label
+/// its stones give it.
+fn preservation_of(concept: &Value, photos: &BTreeSet<String>) -> &'static str {
+    match concept["preservation"].as_str() {
+        Some("creative") => "creative",
+        _ if photos.is_empty() => "creative",
+        _ => "strict",
+    }
+}
+
 fn token(seed: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -310,6 +369,8 @@ fn token(seed: &str) -> String {
 pub fn run(root: &Path, project_id: &str, req: &Request) -> Result<Value> {
     let (dir, _) = project::open(root, project_id)?;
     let concept = concepts::load(&dir, req.concept)?;
+    // An approved design is shown as it was approved, or not at all.
+    project::check_unchanged(&dir, req.concept)?;
     let layout = concept["model"]["layout"].as_str().unwrap_or("");
     let mut scenes: Vec<String> = if req.scenes.is_empty() {
         vec!["studio".to_string()]
@@ -349,14 +410,21 @@ fn render_scenes(
         showcase: Mutex::new(HashMap::new()),
     });
     let running = server::start(Arc::clone(&ctx), 0)?;
-    let profile = std::env::temp_dir().join(format!("jdw-showcase-{}", std::process::id()));
+    let records: Vec<PathBuf> = scenes
+        .iter()
+        .filter_map(|s| record_path(dir, req.concept, s))
+        .collect();
+    let session = browser::Session::start("showcase", &records);
     let (photos, presets) = stones_of(concept);
     let mut results = Vec::new();
+    // Images the page itself refused (construction problems, a render error), among the failed.
+    let mut problems = 0;
     for (i, scene) in scenes.iter().enumerate() {
         let started = Instant::now();
         progress.borrow_mut().set(i, "running", None, None);
         let mut outcome = Err("not run".to_string());
         let mut samples = None;
+        let mut refused_by_page = false;
         // A first headless launch with a new profile sometimes dies early: one retry.
         for _ in 0..2 {
             let tok = token(&format!("{}/{scene}", req.concept));
@@ -382,11 +450,12 @@ fn render_scenes(
                     .unwrap_or(false)
             };
             let ran = browser::run_until(
-                &browser, &profile, &url, req.size, req.size, DEADLINE, &done,
+                &browser, &session, &url, req.size, req.size, DEADLINE, &done,
             );
             let slot = ctx.showcase.lock().ok().and_then(|mut m| m.remove(&tok));
             match (ran, slot.and_then(|s| s.result.map(|r| (r, s.samples)))) {
                 (_, Some((r, n))) => {
+                    refused_by_page = r.is_err();
                     outcome = r;
                     samples = n;
                     break;
@@ -403,8 +472,7 @@ fn render_scenes(
         let seconds = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
         match outcome {
             Ok(png) => {
-                let file = free_name(&out_dir, req.concept, scene);
-                fsx::write_atomic(&file, &png)?;
+                let file = save_image(dir, &out_dir, req.concept, scene, &png)?;
                 let meta = json!({
                     "concept": req.concept,
                     "scene": scene,
@@ -414,7 +482,7 @@ fn render_scenes(
                     "created": clock::now(),
                     "stone_sources": photos,
                     "simulated_stones": presets,
-                    "preservation": if photos.is_empty() { "creative" } else { "strict" },
+                    "preservation": preservation_of(concept, &photos),
                     "note": if photos.is_empty() {
                         "Conceptual visualisation; the stone is simulated with a preset.".to_string()
                     } else {
@@ -429,6 +497,7 @@ fn render_scenes(
                 );
             }
             Err(e) => {
+                problems += usize::from(refused_by_page);
                 progress
                     .borrow_mut()
                     .set(i, "failed", None, Some(e.clone()));
@@ -437,14 +506,16 @@ fn render_scenes(
         }
     }
     running.stop();
-    let _ = std::fs::remove_dir_all(&profile);
+    drop(session);
     let failed = results.iter().filter(|r| r.get("error").is_some()).count();
     project::log(
         dir,
         "showcased",
         json!({ "concept": req.concept, "scenes": scenes, "failed": failed }),
     )?;
-    Ok(json!({ "concept": req.concept, "results": results, "failed": failed }))
+    Ok(
+        json!({ "concept": req.concept, "results": results, "failed": failed, "problems": problems }),
+    )
 }
 
 #[cfg(test)]
@@ -567,5 +638,102 @@ mod tests {
         assert!(server::check_showcase_png(b"GIF89a....", 600)
             .unwrap_err()
             .contains("not a PNG"));
+    }
+
+    #[test]
+    fn images_saved_together_get_their_own_names() {
+        let root = temp_root("showcase-save");
+        let out = root.join("rounds").join("1").join("showcase");
+        let mut names: Vec<String> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8u8)
+                .map(|i| {
+                    let (root, out) = (&root, &out);
+                    s.spawn(move || {
+                        let f = save_image(root, out, "R1-02", "studio", &[i; 64]).unwrap();
+                        // Each command reads back its own image.
+                        assert_eq!(std::fs::read(&f).unwrap(), [i; 64]);
+                        f.file_name().unwrap().to_string_lossy().to_string()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 8);
+        assert_eq!(files_of(&root, "R1-02").len(), 8);
+    }
+
+    #[test]
+    fn the_label_is_the_concepts() {
+        let photos: BTreeSet<String> = ["S6".to_string()].into();
+        let none = BTreeSet::new();
+        assert_eq!(
+            preservation_of(&json!({ "preservation": "strict" }), &photos),
+            "strict"
+        );
+        assert_eq!(
+            preservation_of(&json!({ "preservation": "creative" }), &photos),
+            "creative"
+        );
+        assert_eq!(
+            preservation_of(&json!({ "preservation": "creative" }), &none),
+            "creative"
+        );
+        // Never strict for a simulated stone, whatever the file says.
+        assert_eq!(
+            preservation_of(&json!({ "preservation": "strict" }), &none),
+            "creative"
+        );
+        assert_eq!(preservation_of(&json!({}), &photos), "strict");
+        assert_eq!(preservation_of(&json!({}), &none), "creative");
+    }
+
+    #[test]
+    fn interrupted_records_are_marked_once() {
+        let dir = temp_root("status-interrupted");
+        let scenes = vec!["studio".to_string(), "suede".to_string()];
+        let mut p = Progress::start(&dir, "R1-02", &scenes);
+        p.set(0, "done", Some("R1-02-studio.png".into()), None);
+        p.set(1, "running", None, None);
+        // The command is killed: no destructor runs.
+        std::mem::forget(p);
+        for s in &scenes {
+            mark_interrupted(&record_path(&dir, "R1-02", s).unwrap());
+        }
+        let rec = |s: &str| record(&dir, "R1-02", s).unwrap();
+        assert_eq!(rec("studio").state, "done");
+        assert_eq!(rec("studio").file.as_deref(), Some("R1-02-studio.png"));
+        assert_eq!(rec("suede").state, "failed");
+        assert!(rec("suede").error.unwrap().starts_with("interrupted"));
+        // Not a status record: untouched.
+        let other = dir.join("other.json");
+        std::fs::write(&other, b"{\"state\": \"running\"}").unwrap();
+        mark_interrupted(&other);
+        assert_eq!(std::fs::read(&other).unwrap(), b"{\"state\": \"running\"}");
+    }
+
+    #[test]
+    fn a_changed_approved_concept_is_refused() {
+        let root = temp_root("showcase-approved");
+        let (dir, p) = project::create(&root, "S", "en", None).unwrap();
+        project::new_round(&dir, "", None).unwrap();
+        let file = ids::concept_path(&dir, "R1-01").unwrap();
+        let concept = json!({ "id": "R1-01", "model": { "layout": "pendant", "parts": [] } });
+        fsx::write_json(&file, &concept).unwrap();
+        project::decide(&dir, "R1-01", true, "test", "").unwrap();
+        let mut edited = concept.clone();
+        edited["model"]["layout"] = json!("ring");
+        fsx::write_json(&file, &edited).unwrap();
+        let req = Request {
+            concept: "R1-01",
+            scenes: &[],
+            size: 600,
+            samples: 16,
+        };
+        let e = run(&root, &p.id, &req).unwrap_err();
+        assert!(e.message.contains("changed after the approval"), "{e}");
+        // Refused before anything was started or recorded.
+        assert!(record(&dir, "R1-01", "studio").is_none());
     }
 }

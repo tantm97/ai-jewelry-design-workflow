@@ -237,7 +237,11 @@ fn handle(mut req: Request, ctx: &Ctx, port: u16) {
             .take(feedback::MAX_BODY as u64 + 1)
             .read_to_end(&mut body);
         if limited.is_err() || body.len() > feedback::MAX_BODY {
-            return json_response(req, 413, &json!({ "error": "body too large" }));
+            return json_response(
+                req,
+                413,
+                &json!({ "error": "body too large", "code": "too_large" }),
+            );
         }
         return match path.as_str() {
             "/api/feedback" => match feedback::submit(&ctx.dir, &body) {
@@ -246,7 +250,14 @@ fn handle(mut req: Request, ctx: &Ctx, port: u16) {
                     200,
                     &json!({ "ok": true, "round": s.round, "seq": s.seq }),
                 ),
-                Err(e) => json_response(req, 400, &json!({ "error": e.to_string() })),
+                Err(e) => {
+                    let text = e.to_string();
+                    json_response(
+                        req,
+                        400,
+                        &json!({ "error": text, "code": feedback_error_code(&text) }),
+                    )
+                }
             },
             "/api/render-report" => {
                 let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -268,13 +279,18 @@ fn handle(mut req: Request, ctx: &Ctx, port: u16) {
                     if let Ok(mut r) = ctx.reports.lock() {
                         r.insert(
                             format!("{c}/{view}"),
-                            json!({ "errors": list(&v["errors"]), "construction": list(&v["construction"]) }),
+                            // No construction list means the check did not run: not "no problems".
+                            json!({ "errors": list(&v["errors"]), "construction": if v["construction"].is_array() { list(&v["construction"]) } else { Value::Null } }),
                         );
                     }
                 }
                 json_response(req, 200, &json!({ "ok": true }))
             }
-            _ => json_response(req, 404, &json!({ "error": "not found" })),
+            _ => json_response(
+                req,
+                404,
+                &json!({ "error": "not found", "code": "not_found" }),
+            ),
         };
     }
     if *req.method() != Method::Get && *req.method() != Method::Head {
@@ -297,7 +313,11 @@ fn handle(mut req: Request, ctx: &Ctx, port: u16) {
     if path == "/api/project" {
         return match summary(ctx) {
             Ok(v) => json_response(req, 200, &v),
-            Err(e) => json_response(req, 500, &json!({ "error": e.to_string() })),
+            Err(e) => json_response(
+                req,
+                500,
+                &json!({ "error": e.to_string(), "code": "project_unreadable" }),
+            ),
         };
     }
     if path == "/api/showcase" {
@@ -396,13 +416,19 @@ pub fn summary(ctx: &Ctx) -> Result<Value> {
     let mut rounds = Vec::new();
     for r in project::rounds(&ctx.dir) {
         let photos = feedback::photo_status(&ctx.dir, r.n);
+        let sent = last_sent(&ctx.dir, r.n);
         let mut cs = Vec::new();
         for id in &r.concepts {
             let Ok(mut c) = concepts::load(&ctx.dir, id) else {
                 continue;
             };
             let layout = c["model"]["layout"].as_str().unwrap_or("").to_string();
+            let (stone_photos, stone_presets) = crate::showcase::stones_of(&c);
             if let Some(o) = c.as_object_mut() {
+                o.insert("stone_sources".into(), json!(stone_photos));
+                o.insert("simulated_stones".into(), json!(stone_presets));
+                o.insert("showcase_meta".into(), showcase_meta(&ctx.dir, id));
+                o.insert("last_sent".into(), json!(sent.items.get(id)));
                 o.insert("scenes".into(), json!(crate::showcase::scenes_for(&layout)));
                 o.insert("photos".into(), json!(photos.get(id)));
                 o.remove("model");
@@ -415,14 +441,14 @@ pub fn summary(ctx: &Ctx) -> Result<Value> {
             }
             cs.push(c);
         }
-        rounds.push(json!({ "n": r.n, "created": r.created, "request": r.request, "from_round": r.from_round, "concepts": cs }));
+        rounds.push(json!({ "n": r.n, "created": r.created, "request": r.request, "from_round": r.from_round, "concepts": cs, "last_note": sent.note }));
     }
     let srcs: Vec<Value> = sources::load(&ctx.dir)?
         .sources
         .iter()
         .map(|s| {
             json!({
-                "id": s.id, "role": s.role, "note": s.note, "size_mm": s.size_mm,
+                "id": s.id, "role": s.role, "note": s.note, "size_mm": s.size_mm, "size_assumed": s.size_assumed,
                 "url": format!("/files/sources/{}", s.file),
                 "cutout_url": s.stone.as_ref().map(|st| format!("/files/sources/{}", st.cutout)),
                 "confidence": s.stone.as_ref().map(|st| st.confidence),
@@ -434,12 +460,170 @@ pub fn summary(ctx: &Ctx) -> Result<Value> {
         "rounds": rounds,
         "sources": srcs,
         "pending_feedback": feedback::pending(&ctx.dir).len(),
+        "revision": revision(&ctx.dir),
         "max_photos": feedback::MAX_PHOTOS,
     }))
 }
 
-/// Product photos per concept: the images present and the status of the requested ones. The open
-/// gallery asks for this every few seconds.
+/// A stable code for a refused feedback, so that the page can say it in the user's language. The
+/// English text stays the reference; a text this does not know gets the general code.
+pub fn feedback_error_code(text: &str) -> &'static str {
+    let has = |needle: &str| text.contains(needle);
+    if has("invalid JSON") {
+        "invalid_json"
+    } else if has("feedback is too large") {
+        "too_large"
+    } else if has("the note is too long") {
+        "note_too_long"
+    } else if has("is not a concept of round") {
+        "unknown_concept"
+    } else if has("is named twice in one submission") {
+        "design_duplicate"
+    } else if has("no concept ") {
+        "unknown_concept"
+    } else if has("the comment on") && has("too long") {
+        "comment_too_long"
+    } else if has("an approval is final") {
+        "approval_final"
+    } else if has("unknown decision") {
+        "invalid_decision"
+    } else if has("product photos asked for") {
+        "too_many_photos"
+    } else if has("is asked for twice") {
+        "photo_duplicate"
+    } else if has("is already on its way") {
+        "photo_busy"
+    } else if has("unknown scene") || has("the wrist scene is for") {
+        "invalid_scene"
+    } else if has("send again") {
+        "retry"
+    } else if has("empty") || has("nothing to send") {
+        "empty_feedback"
+    } else if has("round") {
+        "unknown_round"
+    } else {
+        "invalid_feedback"
+    }
+}
+
+/// The first `max` characters of a text read from a project file.
+fn clip(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+/// What the user last sent for a round: per design the last comment and shortlist mark, and the
+/// last round note.
+#[derive(Default)]
+struct LastSent {
+    items: std::collections::BTreeMap<String, Value>,
+    note: Option<Value>,
+}
+
+/// Reads the round's feedback files, oldest first. A file that does not read is skipped: this only
+/// shows the user what they sent.
+fn last_sent(dir: &std::path::Path, round: u32) -> LastSent {
+    let mut out = LastSent::default();
+    let Ok(rd) = std::fs::read_dir(ids::round_dir(dir, round).join("feedback")) else {
+        return out;
+    };
+    let mut files: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    files.sort();
+    for f in files {
+        let Ok(s) = crate::fsx::read_json::<feedback::Saved>(&f) else {
+            continue;
+        };
+        if !s.note.trim().is_empty() {
+            out.note = Some(json!({
+                "text": clip(s.note.trim(), 5000), "sent": clip(&s.sent, 40), "delivered": s.delivered,
+            }));
+        }
+        for it in s.items.iter().take(400) {
+            if ids::parse_concept_id(&it.id).is_none() {
+                continue;
+            }
+            let mut entry = json!({
+                "selected": it.selected, "sent": clip(&s.sent, 40), "delivered": s.delivered,
+                "comment": Value::Null,
+            });
+            // The last comment stays when a later send has none for this design.
+            if !it.comment.trim().is_empty() {
+                entry["comment"] = json!({
+                    "text": clip(it.comment.trim(), 2000), "sent": clip(&s.sent, 40), "delivered": s.delivered,
+                });
+            } else if let Some(old) = out.items.get(&it.id) {
+                entry["comment"] = old["comment"].clone();
+            }
+            out.items.insert(it.id.clone(), entry);
+        }
+    }
+    out
+}
+
+/// What was recorded beside each product photo of a design when it was made: the stone photos it
+/// uses and the note about reconstructed parts. The file is project state: only short, known
+/// values are passed on.
+fn showcase_meta(dir: &std::path::Path, id: &str) -> Value {
+    let mut out = serde_json::Map::new();
+    let Some((r, _)) = ids::parse_concept_id(id) else {
+        return Value::Object(out);
+    };
+    let sdir = ids::round_dir(dir, r).join("showcase");
+    for name in crate::showcase::files_of(dir, id) {
+        let side = sdir.join(&name).with_extension("json");
+        let Ok(v) = crate::fsx::read_json::<Value>(&side) else {
+            continue;
+        };
+        let strings = |x: &Value, keep: &dyn Fn(&str) -> bool| -> Vec<String> {
+            x.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|s| keep(s))
+                .take(20)
+                .map(|s| clip(s, 60))
+                .collect()
+        };
+        let preservation = match v["preservation"].as_str() {
+            Some(p @ ("strict" | "creative")) => json!(p),
+            _ => Value::Null,
+        };
+        out.insert(
+            name,
+            json!({
+                "created": v["created"].as_str().map(|s| clip(s, 40)),
+                "preservation": preservation,
+                "stone_sources": strings(&v["stone_sources"], &|s| ids::parse_source_id(s).is_some()),
+                "simulated_stones": strings(&v["simulated_stones"], &|_| true),
+                "note": v["note"].as_str().map(|s| clip(s, 400)),
+            }),
+        );
+    }
+    Value::Object(out)
+}
+
+/// A cheap fingerprint of what the gallery shows: the open page compares it to know that Claude
+/// added designs or that a decision was recorded elsewhere.
+fn revision(dir: &std::path::Path) -> Value {
+    let rounds = project::rounds(dir);
+    let concepts: usize = rounds.iter().map(|r| r.concepts.len()).sum();
+    // Timestamps have one-second steps: the number of events tells two in the same second apart.
+    let text = std::fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let events = lines.len();
+    let last_event = lines.last().and_then(|line| {
+        let ev: Value = serde_json::from_str(line).ok()?;
+        ev["ts"].as_str().map(|s| clip(s, 40))
+    });
+    json!({ "rounds": rounds.len(), "concepts": concepts, "events": events, "last_event": last_event })
+}
+
+/// Product photos per concept: the images present and the status of the requested ones; with it
+/// the feedback still waiting for Claude and the revision. The open gallery asks for this every
+/// few seconds.
 fn showcase_status(dir: &std::path::Path) -> Value {
     let mut out = serde_json::Map::new();
     for r in project::rounds(dir) {
@@ -447,11 +631,19 @@ fn showcase_status(dir: &std::path::Path) -> Value {
         for id in &r.concepts {
             out.insert(
                 id.clone(),
-                json!({ "showcase": crate::showcase::files_of(dir, id), "photos": photos.get(id) }),
+                json!({
+                    "showcase": crate::showcase::files_of(dir, id),
+                    "showcase_meta": showcase_meta(dir, id),
+                    "photos": photos.get(id),
+                }),
             );
         }
     }
-    json!({ "concepts": out })
+    json!({
+        "concepts": out,
+        "pending_feedback": feedback::pending(dir).len(),
+        "revision": revision(dir),
+    })
 }
 
 #[cfg(test)]
@@ -598,6 +790,228 @@ mod tests {
         // Asked again before Claude has it: refused.
         assert_eq!(post(port, "/api/feedback", good.as_bytes()), 400);
         running.stop();
+    }
+
+    /// Raw HTTP POST; returns the status code and the JSON body.
+    fn post_json(port: u16, path: &str, body: &[u8]) -> (u16, Value) {
+        use std::io::Write;
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        s.write_all(head.as_bytes()).unwrap();
+        s.write_all(body).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        let status = resp
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let json = resp
+            .split_once("\r\n\r\n")
+            .and_then(|(_, b)| serde_json::from_str(b).ok())
+            .unwrap_or(Value::Null);
+        (status, json)
+    }
+
+    /// A project with round 1 (R1-01 using stone photo S2, R1-02 with a preset stone) and an empty
+    /// round 2.
+    fn gallery_project(name: &str) -> (PathBuf, Arc<Ctx>) {
+        use crate::fsx;
+        let root = project::tests::temp_root(name);
+        let (dir, p) = project::create(&root, "G", "vi", None).unwrap();
+        let mut r = project::new_round(&dir, "a pendant", None).unwrap();
+        let photo = json!({ "id": "R1-01", "name": "Lotus", "model": { "layout": "pendant", "parts": [
+            { "type": "cabochon", "material": { "photo": "S2" } }, { "type": "bail" } ] } });
+        let preset = json!({ "id": "R1-02", "name": "Leaf", "model": { "layout": "pendant", "parts": [
+            { "type": "cabochon", "material": "jade-lavender" } ] } });
+        for c in [&photo, &preset] {
+            let id = c["id"].as_str().unwrap();
+            fsx::write_json(&ids::concept_path(&dir, id).unwrap(), c).unwrap();
+            r.concepts.push(id.into());
+        }
+        project::save_round(&dir, &r).unwrap();
+        let ctx = Arc::new(Ctx {
+            dir: dir.clone(),
+            project_id: p.id,
+            drafts: Vec::new(),
+            reports: Mutex::new(HashMap::new()),
+            showcase: Mutex::new(HashMap::new()),
+        });
+        (dir, ctx)
+    }
+
+    #[test]
+    fn refused_feedback_has_a_code_and_writes_nothing() {
+        use crate::fsx;
+        let (dir, ctx) = gallery_project("http-codes");
+        let events = fsx::read_string(&dir.join("events.jsonl")).unwrap();
+        let running = start(ctx, 0).unwrap();
+        let long = "x".repeat(2001);
+        for (code, body) in [
+            ("invalid_json", "{not json".to_string()),
+            ("invalid_json", r#"{"round":1,"extra":true}"#.to_string()),
+            (
+                "unknown_concept",
+                r#"{"round":1,"items":[{"id":"R1-09","selected":true}]}"#.to_string(),
+            ),
+            (
+                "unknown_round",
+                r#"{"round":7,"items":[{"id":"R7-01","selected":true}]}"#.to_string(),
+            ),
+            (
+                "comment_too_long",
+                format!(r#"{{"round":1,"items":[{{"id":"R1-01","comment":"{long}"}}]}}"#),
+            ),
+            (
+                "note_too_long",
+                format!(r#"{{"round":1,"note":"{}"}}"#, "x".repeat(5001)),
+            ),
+            (
+                "invalid_decision",
+                r#"{"round":1,"items":[{"id":"R1-01","decision":"maybe"}]}"#.to_string(),
+            ),
+            (
+                "invalid_scene",
+                r#"{"round":1,"items":[{"id":"R1-01","showcase":["beach"]}]}"#.to_string(),
+            ),
+            (
+                "invalid_scene",
+                r#"{"round":1,"items":[{"id":"R1-01","showcase":["wrist"]}]}"#.to_string(),
+            ),
+            (
+                "photo_duplicate",
+                r#"{"round":1,"items":[{"id":"R1-01","showcase":["studio","studio"]}]}"#
+                    .to_string(),
+            ),
+        ] {
+            let (status, v) = post_json(running.port, "/api/feedback", body.as_bytes());
+            assert_eq!(status, 400, "{body}");
+            assert_eq!(v["code"], code, "{v}");
+            assert!(v["error"].as_str().is_some_and(|e| !e.is_empty()));
+        }
+        let (status, v) = post_json(running.port, "/api/nope", b"{}");
+        assert_eq!((status, v["code"].as_str()), (404, Some("not_found")));
+        assert!(!dir.join("rounds/1/feedback").exists());
+        assert_eq!(fsx::read_string(&dir.join("events.jsonl")).unwrap(), events);
+        // An approval is recorded only by a send that holds it; rejecting it afterwards is refused.
+        assert!(project::decisions(&dir).is_empty());
+        let approve = br#"{"round":1,"items":[{"id":"R1-01","decision":"approve"}]}"#;
+        assert_eq!(post_json(running.port, "/api/feedback", approve).0, 200);
+        assert_eq!(project::decisions(&dir)["R1-01"], "approved");
+        let reject = br#"{"round":1,"items":[{"id":"R1-01","decision":"reject"}]}"#;
+        let (status, v) = post_json(running.port, "/api/feedback", reject);
+        assert_eq!((status, v["code"].as_str()), (400, Some("approval_final")));
+        assert_eq!(project::decisions(&dir)["R1-01"], "approved");
+        assert_eq!(feedback_error_code("3 is already on its way"), "photo_busy");
+        assert_eq!(
+            feedback_error_code("9 product photos asked for; the limit is 8 at a time"),
+            "too_many_photos"
+        );
+        assert_eq!(feedback_error_code("something new"), "invalid_feedback");
+        running.stop();
+    }
+
+    #[test]
+    fn summary_tells_what_was_sent_and_which_stones() {
+        let (dir, ctx) = gallery_project("http-summary");
+        let v = summary(&ctx).unwrap();
+        let (c1, c2) = (
+            &v["rounds"][0]["concepts"][0],
+            &v["rounds"][0]["concepts"][1],
+        );
+        assert_eq!(c1["stone_sources"], json!(["S2"]));
+        assert_eq!(c1["simulated_stones"], json!([]));
+        assert_eq!(c2["stone_sources"], json!([]));
+        assert_eq!(c2["simulated_stones"], json!(["jade-lavender"]));
+        assert!(c1["last_sent"].is_null() && v["rounds"][0]["last_note"].is_null());
+        assert_eq!(v["pending_feedback"], 0);
+        assert_eq!(v["revision"]["rounds"], 1);
+        assert_eq!(v["revision"]["concepts"], 2);
+        let before = v["revision"].clone();
+
+        // A rejection, then an approval of the same design: the server takes both.
+        let first = br#"{"round":1,"items":[{"id":"R1-01","selected":true,"comment":" thinner bail "},{"id":"R1-02","decision":"reject"}],"note":"warmer gold"}"#;
+        feedback::submit(&dir, first).unwrap();
+        let second = br#"{"round":1,"items":[{"id":"R1-01","selected":false},{"id":"R1-02","decision":"approve"}]}"#;
+        feedback::submit(&dir, second).unwrap();
+        assert_eq!(project::decisions(&dir)["R1-02"], "approved");
+        let v = summary(&ctx).unwrap();
+        let c1 = &v["rounds"][0]["concepts"][0];
+        // The comment of the first send stays; the shortlist mark is the one of the last send.
+        assert_eq!(c1["last_sent"]["comment"]["text"], "thinner bail");
+        assert_eq!(c1["last_sent"]["comment"]["delivered"], false);
+        assert_eq!(c1["last_sent"]["selected"], false);
+        assert_eq!(v["rounds"][0]["last_note"]["text"], "warmer gold");
+        assert_eq!(v["pending_feedback"], 2);
+        assert_ne!(v["revision"], before);
+        let poll = showcase_status(&dir);
+        assert_eq!(poll["pending_feedback"], 2);
+        assert_eq!(poll["revision"], v["revision"]);
+
+        // Delivered to Claude: nothing waits, the sent text is still shown.
+        for (path, saved) in feedback::pending(&dir) {
+            feedback::mark_delivered(&path, &saved).unwrap();
+        }
+        let v = summary(&ctx).unwrap();
+        assert_eq!(v["pending_feedback"], 0);
+        assert_eq!(v["rounds"][0]["last_note"]["delivered"], true);
+        assert_eq!(
+            v["rounds"][0]["concepts"][0]["last_sent"]["comment"]["text"],
+            "thinner bail"
+        );
+
+        // A new round with a design changes the revision.
+        let mut r2 = project::new_round(&dir, "", Some(1)).unwrap();
+        assert_eq!(revision(&dir)["rounds"], 2);
+        assert_eq!(revision(&dir)["concepts"], 2);
+        let c = json!({ "id": "R2-01", "model": { "layout": "pendant", "parts": [] } });
+        crate::fsx::write_json(&ids::concept_path(&dir, "R2-01").unwrap(), &c).unwrap();
+        r2.concepts.push("R2-01".into());
+        project::save_round(&dir, &r2).unwrap();
+        assert_eq!(revision(&dir)["concepts"], 3);
+    }
+
+    #[test]
+    fn showcase_notes_and_order_come_from_the_records() {
+        use crate::fsx;
+        let (dir, ctx) = gallery_project("http-sidecar");
+        let sdir = dir.join("rounds/1/showcase");
+        // Written newest first, so that file times disagree with the recorded times.
+        for (name, created, note) in [
+            ("R1-01-suede.png", "2026-12-10T18:45:57Z", "newest"),
+            ("R1-01-studio-2.png", "2026-12-10T18:39:57Z", "middle"),
+            ("R1-01-studio.png", "2026-12-10T18:25:47Z", "oldest"),
+        ] {
+            fsx::write_atomic(&sdir.join(name), b"png").unwrap();
+            let side = json!({ "created": created, "preservation": "strict", "note": note,
+                "stone_sources": ["S2", "../etc", 7], "simulated_stones": [] });
+            fsx::write_json(&sdir.join(name).with_extension("json"), &side).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            crate::showcase::files_of(&dir, "R1-01"),
+            ["R1-01-studio.png", "R1-01-studio-2.png", "R1-01-suede.png"]
+        );
+        // A damaged record: the image is still listed, without a note.
+        fsx::write_atomic(&sdir.join("R1-01-bokeh-warm.png"), b"png").unwrap();
+        fsx::write_atomic(&sdir.join("R1-01-bokeh-warm.json"), b"{broken").unwrap();
+        let v = summary(&ctx).unwrap();
+        let c1 = &v["rounds"][0]["concepts"][0];
+        assert_eq!(c1["showcase"].as_array().unwrap().len(), 4);
+        let meta = &c1["showcase_meta"];
+        assert_eq!(meta["R1-01-suede.png"]["note"], "newest");
+        assert_eq!(meta["R1-01-suede.png"]["preservation"], "strict");
+        // Only source ids are passed on.
+        assert_eq!(meta["R1-01-suede.png"]["stone_sources"], json!(["S2"]));
+        assert!(meta["R1-01-bokeh-warm.png"].is_null());
+        assert_eq!(
+            showcase_status(&dir)["concepts"]["R1-01"]["showcase_meta"]["R1-01-studio.png"]
+                ["created"],
+            "2026-12-10T18:25:47Z"
+        );
     }
 
     #[test]

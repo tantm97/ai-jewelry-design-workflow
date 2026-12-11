@@ -6,9 +6,10 @@ import * as THREE from 'three';
 import { HDRLoader } from './vendor/HDRLoader.js';
 import { OrbitControls } from './vendor/OrbitControls.js';
 import { buildModel, stoneDisclosure, captionNote } from './build.js';
-import { viewFor, frameOf, pictureSize } from './layouts.js';
+import { viewFor, frameOf, framesWhole, fitDistance, pictureSize } from './layouts.js';
 import { addLightTent } from './scenes.js';
 
+window.__jdwStarted = true; // the page's watchdog (render.html) reports a script that never got here
 const q = new URLSearchParams(location.search);
 const view = q.get('view') ?? 'three-quarter';
 const interactive = q.get('interactive') === '1';
@@ -41,7 +42,7 @@ async function main() {
   const used = new Set(stoneDisclosure(concept.model).photos);
   await Promise.all(Object.entries(sources ?? {}).map(async ([sid, s]) => {
     if (!used.has(sid) || !s.cutout_url) return;
-    const tex = await loader.loadAsync(s.cutout_url);
+    const tex = await loader.loadAsync(s.cutout_url).catch(() => { throw new Error(`could not load the photo of ${sid} (its cut-out is missing or unreadable; add the source again)`); });
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.anisotropy = 8;
     photos[sid] = tex;
@@ -64,7 +65,7 @@ async function main() {
   const pmrem = new THREE.PMREMGenerator(renderer);
   // Studio lighting from a CC0 HDRI (Poly Haven, studio_small_09): soft boxes give metal and jade
   // their highlights.
-  const hdr = await new HDRLoader().loadAsync('./vendor/studio_small_09_1k.hdr');
+  const hdr = await new HDRLoader().loadAsync('./vendor/studio_small_09_1k.hdr').catch(() => { throw new Error('could not load the studio lighting (renderer/vendor/studio_small_09_1k.hdr)'); });
   hdr.mapping = THREE.EquirectangularReflectionMapping;
   scene.environment = pmrem.fromEquirectangular(hdr).texture;
   // Polished metal reflects a light tent instead of a dark room; stones keep the plain studio light,
@@ -72,7 +73,7 @@ async function main() {
   const tent = pmrem.fromEquirectangular(addLightTent(hdr, 0.3)).texture;
   built.root.traverse((o) => {
     for (const m of o.isMesh ? [o.material].flat() : []) {
-      if (m.metalness === 1) { m.envMap = tent; m.envMapRotation.set(0, 1.2, 0); }
+      if (m.metalness === 1) { m.envMap = tent; m.envMapRotation.set(0, 1.2, 0); m.envMapIntensity = m.userData.draftEnv ?? 1; }
     }
   });
   hdr.dispose();
@@ -80,14 +81,18 @@ async function main() {
   scene.environmentRotation = new THREE.Euler(0, 1.2, 0);
   scene.add(built.root);
 
-  // Frame everything except chains, cords and hair sticks, which run out of the picture.
-  const box = frameOf(built.root);
+  // Frame everything except chains, cords and hair sticks, which run out of the picture. A bracelet
+  // or bangle is shown whole, band included, in the three-quarter and side views.
+  const layout = built.layout ?? concept.model?.layout;
+  const whole = framesWhole(layout, view);
+  const box = frameOf(built.root, { whole });
   const sphere = box.getBoundingSphere(new THREE.Sphere());
-  const v = viewFor(built.layout ?? concept.model?.layout, view);
+  const v = viewFor(layout, view);
   const camera = new THREE.PerspectiveCamera(26, W / H, 0.1, 5000);
-  const fit = sphere.radius / Math.sin((camera.fov * Math.PI) / 360);
+  // The narrower side of the picture decides the distance (a tall window would clip left and right).
+  const margin = (showLabel ? 1.12 : 1.05) * (built.wrist && !whole ? 1.35 : 1);
   camera.up.copy(v.up);
-  camera.position.copy(sphere.center).addScaledVector(v.dir, fit * (showLabel ? 1.12 : 1.05) * (built.wrist ? 1.35 : 1));
+  camera.position.copy(sphere.center).addScaledVector(v.dir, fitDistance(sphere.radius, camera.fov, W / H) * margin);
   camera.lookAt(sphere.center);
 
   // Soft shadow catcher: behind a hanging piece, under the
@@ -135,7 +140,11 @@ async function main() {
     controls.target.copy(sphere.center);
     controls.enableDamping = true;
     addEventListener('resize', () => {
+      // Keep the piece fitted: the distance follows the narrower side of the new window.
+      const before = fitDistance(sphere.radius, camera.fov, camera.aspect);
       camera.aspect = innerWidth / innerHeight;
+      const offset = camera.position.clone().sub(controls.target).multiplyScalar(fitDistance(sphere.radius, camera.fov, camera.aspect) / before);
+      camera.position.copy(controls.target).add(offset);
       camera.updateProjectionMatrix();
       renderer.setSize(innerWidth, innerHeight);
     });
@@ -148,8 +157,9 @@ async function main() {
   await report(errors, construction);
 }
 
-/** When jdw renders (report=1), tell it which spec problems the page found. */
-async function report(errors, construction = []) {
+/** When jdw renders (report=1), tell it which spec problems the page found. Without `construction`
+ *  the check did not run, which jdw must not take for a pass. */
+async function report(errors, construction) {
   if (q.get('report') !== '1') return;
   try {
     await fetch('/api/render-report', {
@@ -163,7 +173,7 @@ async function report(errors, construction = []) {
 }
 
 main().catch(async (e) => {
-  const errors = [String(e.message ?? e)];
+  const errors = [e instanceof Error ? e.message : `the page could not be drawn (${e?.type ?? e})`];
   showErrors(errors);
   window.__jdw = { errors };
   document.title = 'failed';

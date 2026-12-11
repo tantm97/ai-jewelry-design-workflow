@@ -12,8 +12,10 @@
     <p class="eyebrow" data-t="eyebrow">Design gallery</p>
     <h1 id="title">…</h1>
   </div>
-  <nav id="rounds" class="rounds" aria-label="Rounds"></nav>
+  <nav id="rounds" class="rounds" aria-label="Rounds" data-ta="rounds"></nav>
 </header>
+
+<div id="status" class="status" role="status" hidden></div>
 
 <section id="sources" class="sources" hidden>
   <h2 data-t="sources">Your stones and references</h2>
@@ -26,45 +28,52 @@
     <label class="filter"><span data-t="show">Show</span>
       <select id="filter">
         <option value="all" data-t="all">All</option>
-        <option value="selected" data-t="selected">Selected</option>
+        <option value="shortlist" data-t="shortlisted">Shortlisted</option>
         <option value="approved" data-t="approved">Approved</option>
         <option value="rejected" data-t="rejected">Rejected</option>
       </select>
     </label>
     <button id="compare" class="btn" disabled data-t="compare">Compare</button>
   </div>
+  <p class="legend" data-t="legend"></p>
 </section>
 
-<main id="grid" class="grid" aria-live="polite"></main>
+<main id="grid" class="grid"></main>
 
 <footer class="send">
   <label class="note">
     <span data-t="note">Note for the whole round</span>
-    <textarea id="note" rows="2" data-tp="notePlaceholder" placeholder="e.g. warmer gold, fewer petals, more traditional"></textarea>
+    <textarea id="note" rows="2" maxlength="5000" data-tp="notePlaceholder" placeholder="e.g. warmer gold, fewer petals, more traditional"></textarea>
+    <span id="last-note" class="last-note" hidden></span>
   </label>
   <div class="send-side">
-    <p id="summary" class="summary"></p>
-    <button id="send" class="btn primary" data-t="send">Send to Claude</button>
+    <p id="summary" class="summary" role="status"></p>
+    <button id="send" class="btn primary" disabled data-t="send">Send to Claude</button>
   </div>
 </footer>
 
 <dialog id="detail" class="sheet">
+  <div class="sheet-head">
+    <p class="eyebrow" id="d-id"></p>
+    <button class="close" data-close aria-label="Close" data-ta="close">×</button>
+  </div>
   <div class="sheet-inner">
     <div class="viewer">
       <div id="views" class="views" role="tablist"></div>
       <div id="stage" class="stage"></div>
+      <p id="stage-note" class="stage-note"></p>
       <div id="stone-compare" class="stone-compare"></div>
     </div>
     <aside class="info">
-      <button class="close" data-close aria-label="Close">×</button>
-      <p class="eyebrow" id="d-id"></p>
       <h2 id="d-name"></h2>
       <p id="d-meta" class="meta"></p>
       <div id="d-fields"></div>
       <div class="decide" id="d-decide"></div>
+      <div id="d-hint"></div>
       <label class="comment"><span data-t="comment">Comment</span>
-        <textarea id="d-comment" rows="3"></textarea>
+        <textarea id="d-comment" rows="3" maxlength="2000"></textarea>
       </label>
+      <div id="d-sent"></div>
       <section class="photos" id="d-photos">
         <h3 data-t="productPhotos">Product photos</h3>
         <div id="d-scenes" class="decide"></div>
@@ -79,14 +88,27 @@
 <dialog id="comparer" class="sheet wide">
   <div class="compare-head">
     <h2 data-t="compare">Compare</h2>
-    <button class="close" data-close aria-label="Close">×</button>
+    <button class="close" data-close aria-label="Close" data-ta="close">×</button>
   </div>
   <div id="compare-grid" class="compare-grid"></div>
 </dialog>
 
 <dialog id="lightbox" class="sheet">
-  <button class="close" data-close aria-label="Close">×</button>
-  <img id="lightbox-img" alt="">
+  <button class="close" data-close aria-label="Close" data-ta="close">×</button>
+  <img id="lightbox-img" alt="" data-ta="enlarged">
+</dialog>
+
+<dialog id="confirm" class="sheet small" aria-labelledby="confirm-title">
+  <div class="confirm">
+    <h2 id="confirm-title" data-t="confirmTitle">Approve for good?</h2>
+    <p id="confirm-text"></p>
+    <ul id="confirm-list"></ul>
+    <p class="warn" data-t="confirmWarn"></p>
+    <div class="confirm-actions">
+      <button id="confirm-no" class="btn" data-close data-t="confirmNo">Go back</button>
+      <button id="confirm-yes" class="btn primary" data-t="confirmYes">Approve and send</button>
+    </div>
+  </div>
 </dialog>
 
 <div id="toast" class="toast" role="status" hidden></div>

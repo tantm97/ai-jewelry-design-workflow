@@ -7,10 +7,12 @@ import * as THREE from 'three';
 import { HDRLoader } from './vendor/HDRLoader.js';
 import { WebGLPathTracer, PhysicalCamera } from './vendor/three-gpu-pathtracer.module.js';
 import { buildModel, stoneDisclosure } from './build.js';
+import { tracedMaterial } from './materials.js';
 import { buildScene, cameraPose, addLightTent, SCENES } from './scenes.js';
 import { frameOf } from './layouts.js';
 import { healSpecks } from './specks.js';
 
+window.__jdwStarted = true; // the page's watchdog (showcase.html) reports a script that never got here
 const q = new URLSearchParams(location.search);
 const sceneName = q.get('scene') ?? 'studio';
 const size = Math.min(2400, Math.max(300, Number(q.get('size') ?? 1200)));
@@ -34,6 +36,7 @@ async function fail(problems) {
   el.textContent = problems.join('\n');
   el.style.display = 'block';
   status('failed');
+  window.__jdwReported = true;
   try { await post('/api/showcase/failed', JSON.stringify({ problems }), 'application/json'); } catch { /* jdw reaches its deadline */ }
 }
 
@@ -47,7 +50,7 @@ async function load() {
   return data.concept ? data : { concept: data, sources: {} };
 }
 
-/** Materials the path tracer handles: no clearcoat (renders black in this version), finite attenuation. */
+/** Materials the path tracer handles (see tracedMaterial); photo faces are set aside to be redrawn. */
 function forPathTracing(root, photoTextures) {
   const faces = []; // { mesh, index, material } photo faces to redraw exactly after tracing
   const convert = (m, mesh, index) => {
@@ -58,15 +61,7 @@ function forPathTracing(root, photoTextures) {
       // During tracing the face emits the photo's light so that reflections and bounce light match it.
       return new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0xffffff, emissiveMap: m.map, roughness: 0.3, alphaTest: m.alphaTest, alphaMap: m.alphaTest > 0 ? m.map : null });
     }
-    if (m.isMeshPhysicalMaterial) {
-      const c = m.clone();
-      if (c.clearcoat > 0) { c.roughness = Math.min(c.roughness, Math.max(0.03, c.clearcoatRoughness)); c.clearcoat = 0; }
-      if (!Number.isFinite(c.attenuationDistance)) c.attenuationDistance = 1e4;
-      if (m.userData.jade) { c.transmission = Math.min(c.transmission, 0.3); c.attenuationDistance = Math.max(c.attenuationDistance, 8); }
-      c.onBeforeCompile = () => {};
-      return c;
-    }
-    return m;
+    return tracedMaterial(m);
   };
   root.traverse((o) => {
     if (!o.isMesh) return;
@@ -116,7 +111,7 @@ async function main() {
   const loader = new THREE.TextureLoader();
   await Promise.all(Object.entries(sources ?? {}).map(async ([sid, s]) => {
     if (!used.has(sid) || !s.cutout_url) return;
-    const tex = await loader.loadAsync(s.cutout_url);
+    const tex = await loader.loadAsync(s.cutout_url).catch(() => { throw new Error(`could not load the photo of ${sid} (its cut-out is missing or unreadable; add the source again)`); });
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.anisotropy = 8;
     photos[sid] = tex;
@@ -145,7 +140,7 @@ async function main() {
   scene.add(setup.group);
   scene.background = setup.background;
 
-  const hdr = await new HDRLoader().setDataType(THREE.FloatType).loadAsync('./vendor/studio_small_09_1k.hdr');
+  const hdr = await new HDRLoader().setDataType(THREE.FloatType).loadAsync('./vendor/studio_small_09_1k.hdr').catch(() => { throw new Error('could not load the studio lighting (renderer/vendor/studio_small_09_1k.hdr)'); });
   hdr.mapping = THREE.EquirectangularReflectionMapping;
   addLightTent(hdr, setup.tent);
   scene.environment = hdr;
@@ -211,7 +206,8 @@ async function main() {
   const blob = await new Promise((r) => final.c.toBlob(r, 'image/png'));
   console.log(`showcase ${sceneName}: ${reached} samples in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
   await post('/api/showcase/result', blob, 'image/png');
+  window.__jdwReported = true;
   status('done');
 }
 
-main().catch((e) => fail([String(e?.message ?? e)]));
+main().catch((e) => fail([e instanceof Error ? e.message : `the page could not be drawn (${e?.type ?? e})`]));

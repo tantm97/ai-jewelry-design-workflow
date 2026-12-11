@@ -188,17 +188,20 @@ export function buildScene(name, piece) {
   let keyFrom = new THREE.Vector3(0.5, 1, 1); // direction the key light comes from
   // Camera distance as a multiple of the distance that just fits the piece: hanging pieces are shown
   // with the stone at about 40 % of the width and the chain or cord rising out of the frame.
-  let zoom = band ? 1.3 : piece.layout === 'ring' ? 1.5 : 1.75;
+  // A ring fills the picture: it spans more than half of the width (the distance that fits its
+  // bounding sphere leaves a wide margin round a ring seen from above).
+  let zoom = band ? 1.3 : piece.layout === 'ring' ? 0.85 : 1.75;
   const envRotation = 1.2;
 
   if (name === 'studio') {
     // A seamless sweep: wall behind the piece curving into the floor below it.
     // With an arm in the picture both stay clear of its widest part.
     const arm = band ? piece.wrist : null;
-    const wallZ = Math.min(box.min.z - Math.max(6, R * 1.2), arm ? -arm.a * 1.6 : Infinity);
-    const floorY = arm ? -arm.b * 1.6 : band ? bottom - 0.5 : box.min.y - R * 2.5;
-    const curve = new THREE.Shape();
+    // A ring stands on the floor (its shadow under it), so the sweep begins to rise only behind it.
+    const ring = piece.layout === 'ring';
     const rad = R * 2;
+    const wallZ = Math.min(box.min.z - (ring ? rad + R * 0.5 : Math.max(6, R * 1.2)), arm ? -arm.a * 1.6 : Infinity);
+    const floorY = arm ? -arm.b * 1.6 : ring ? bottom - 0.02 : band ? bottom - 0.5 : box.min.y - R * 2.5;
     const pts = [];
     for (let i = 0; i <= 24; i++) {
       const a = (Math.PI / 2) * (i / 24);

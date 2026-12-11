@@ -5,6 +5,7 @@ use crate::clock;
 use crate::error::{fail, JdwError, Result};
 use crate::fsx;
 use crate::ids;
+use crate::lock;
 use crate::project;
 use crate::segment;
 use crate::trace::Ellipse;
@@ -17,6 +18,10 @@ use std::path::Path;
 
 pub const MAX_BYTES: u64 = 25 * 1024 * 1024;
 pub const MAX_SIDE: u32 = 8000;
+/// Smaller than this a side, a picture shows nothing a design can use.
+pub const MIN_SIDE: u32 = 64;
+/// Longest note kept with a source, in characters.
+pub const MAX_NOTE: usize = 500;
 pub const ROLES: [&str; 6] = [
     "stone",
     "structure",
@@ -145,6 +150,10 @@ pub struct Source {
     /// Length, width, height in millimetres when the user gave them.
     #[serde(default)]
     pub size_mm: Option<[f64; 3]>,
+    /// The size was assumed (by Claude or from a typical stone), not measured by the user. Never
+    /// shown as measured.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub size_assumed: bool,
     #[serde(default)]
     pub note: String,
     pub added: String,
@@ -157,28 +166,71 @@ pub struct Index {
     pub sources: Vec<Source>,
 }
 
+/// Reads the sources index. The file is untrusted: an entry whose id or file names are not of the
+/// form `jdw` writes is refused, so no path is ever built from it.
 pub fn load(dir: &Path) -> Result<Index> {
     let f = dir.join("sources").join("index.json");
     if !f.is_file() {
         return Ok(Index::default());
     }
-    fsx::read_json(&f)
+    let index: Index = fsx::read_json(&f)?;
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, s) in index.sources.iter().enumerate() {
+        let problem = if ids::parse_source_id(&s.id).is_none() {
+            Some(format!("id {:?} is not a source id", s.id))
+        } else if !seen.insert(s.id.as_str()) {
+            Some(format!("id {} is used twice", s.id))
+        } else if !ids::valid_source_file(&s.file) {
+            Some(format!(
+                "file {:?} of {} is not a stored photo name",
+                s.file, s.id
+            ))
+        } else {
+            s.stone
+                .as_ref()
+                .filter(|st| st.cutout != ids::cutout_name(&s.id))
+                .map(|st| format!("cut-out {:?} of {} is not its cut-out", st.cutout, s.id))
+        };
+        if let Some(problem) = problem {
+            return Err(JdwError::new(format!(
+                "{} is not valid: entry {}: {problem}",
+                f.display(),
+                i + 1
+            ))
+            .hint("the index was changed outside jdw; restore it, nothing was read or written through it"));
+        }
+    }
+    Ok(index)
 }
 
-/// "20x15x7" or "20x15" (length x width [x height], mm).
+/// A size in millimetres: one number is the diameter of a round stone ("15"), two are length x
+/// width ("20x15"), three add the thickness ("20x15x7", "15x15x4").
 pub fn parse_size(s: &str) -> Result<[f64; 3]> {
     let parts: Vec<&str> = s.split(['x', 'X', '*', '×']).map(str::trim).collect();
     let nums: Vec<f64> = parts.iter().filter_map(|p| p.parse::<f64>().ok()).collect();
-    if !(2..=3).contains(&parts.len())
+    if !(1..=3).contains(&parts.len())
         || nums.len() != parts.len()
         || nums
             .iter()
             .any(|n| !n.is_finite() || *n <= 0.0 || *n > 500.0)
     {
-        return Err(JdwError::new(format!("invalid size {s:?}"))
-            .hint("give length x width [x height] in millimetres, e.g. 20x15x7"));
+        return Err(JdwError::new(format!("invalid size {s:?}")).hint(
+            "give millimetres: D (diameter of a round stone, e.g. 15), LxW (20x15) or LxWxH (20x15x7); the thickness is always the third number, e.g. 15x15x4",
+        ));
     }
-    Ok([nums[0], nums[1], nums.get(2).copied().unwrap_or(0.0)])
+    let width = nums.get(1).copied().unwrap_or(nums[0]);
+    Ok([nums[0], width, nums.get(2).copied().unwrap_or(0.0)])
+}
+
+/// Refuses a note longer than `MAX_NOTE` characters.
+pub fn check_note(note: &str) -> Result<()> {
+    let n = note.chars().count();
+    if n > MAX_NOTE {
+        return fail(format!(
+            "the note has {n} characters; at most {MAX_NOTE} are kept with a source"
+        ));
+    }
+    Ok(())
 }
 
 pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
@@ -246,6 +298,15 @@ fn read_image(file: &Path) -> Result<(Vec<u8>, &'static str, image::DynamicImage
     let bytes = fsx::read(file)?;
     let ext = sniff(&bytes).ok_or_else(|| JdwError::new("not a PNG, JPEG or WebP image"))?;
     let img = decode(&bytes)?;
+    if img.width() < MIN_SIDE || img.height() < MIN_SIDE {
+        return Err(JdwError::new(format!(
+            "{} is {} x {} px; an image needs at least {MIN_SIDE} px per side",
+            file.display(),
+            img.width(),
+            img.height()
+        ))
+        .hint("use the original photo, not a thumbnail"));
+    }
     Ok((bytes, ext, img))
 }
 
@@ -265,6 +326,32 @@ fn png(image: &image::RgbaImage) -> Result<Vec<u8>> {
         .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
         .map_err(|e| JdwError::new(format!("could not encode the image: {e}")))?;
     Ok(out)
+}
+
+/// Whether a cut-out shows a stone well enough to be added, with or without a hint.
+fn accepted(c: &segment::Cutout) -> bool {
+    c.confidence >= segment::REFUSE_BELOW
+}
+
+/// Why a cut-out is refused, and what to do about it.
+fn refusal(c: &segment::Cutout, hinted: bool) -> JdwError {
+    let why = c.notes.iter().find(|n| n.starts_with("no ")).map_or(
+        if hinted {
+            "the outline could not be found"
+        } else {
+            "no stone could be separated from the background"
+        },
+        String::as_str,
+    );
+    let e = JdwError::new(format!(
+        "{why} (confidence {}); nothing was added",
+        c.confidence
+    ));
+    if hinted {
+        e.hint("look at the photo again and correct the hint; --check shows the outline without adding")
+    } else {
+        e.hint("point at the stone with --stone cx,cy,rx,ry (centre and radii as fractions of the photo's width and height, e.g. --stone 0.5,0.5,0.3,0.3); --check shows the outline without adding")
+    }
 }
 
 /// What a cut-out would be, without adding anything to the project.
@@ -296,7 +383,7 @@ pub fn check(dir: &Path, file: &Path, hint: Option<&Hint>) -> Result<Check> {
     Ok(Check {
         overlay,
         confidence: c.confidence,
-        accepted: hint.is_none() || c.confidence >= segment::REFUSE_BELOW,
+        accepted: accepted(&c),
         hole: c.hole,
         bbox: c.bbox,
         notes: c.notes,
@@ -321,6 +408,7 @@ pub fn add(
     let (bytes, ext, img) = read_image(file)?;
     let sha = format!("{:x}", Sha256::digest(&bytes));
 
+    let _lock = crate::lock::project(dir)?;
     let mut index = load(dir)?;
     if let Some(existing) = index.sources.iter().find(|s| {
         s.sha256 == sha && s.role == role && s.stone.as_ref().and_then(|f| f.hint.as_ref()) == hint
@@ -329,16 +417,8 @@ pub fn add(
     }
     let cut = if role == "stone" {
         let c = cut_out(&img.to_rgb8(), hint)?;
-        if hint.is_some() && c.confidence < segment::REFUSE_BELOW {
-            return Err(JdwError::new(format!(
-                "{} (confidence {}); nothing was added",
-                c.notes
-                    .iter()
-                    .find(|n| n.starts_with("no "))
-                    .map_or("the outline could not be found", String::as_str),
-                c.confidence
-            ))
-            .hint("look at the photo again and correct the hint; --check shows the outline without adding"));
+        if !accepted(&c) {
+            return Err(refusal(&c, hint.is_some()));
         }
         Some(c)
     } else {
@@ -373,7 +453,7 @@ pub fn add(
             confidence: c.confidence,
             notes: c.notes,
             hole: c.hole.as_ref().map(|h| {
-                let mm = size_mm.map(|[l, w, _]| (h.ratio * l.max(w) * 10.0).round() / 10.0);
+                let mm = hole_mm(h.ratio, size_mm);
                 json!({ "center": h.center, "diameter": h.diameter, "ratio": h.ratio, "diameter_mm": mm })
             }),
             uv_box: Some(c.uv_box),
@@ -395,6 +475,7 @@ pub fn add(
         width: img.width(),
         height: img.height(),
         size_mm,
+        size_assumed: false,
         note: note.to_string(),
         added: clock::now(),
         stone,
@@ -403,6 +484,91 @@ pub fn add(
     fsx::write_json(&src_dir.join("index.json"), &index)?;
     project::log(dir, "source-added", json!({ "source": id, "role": role }))?;
     Ok(source)
+}
+
+/// The hole's diameter in millimetres: its share of the stone's longer side, to 0.1 mm.
+fn hole_mm(ratio: f64, size_mm: Option<[f64; 3]>) -> Option<f64> {
+    size_mm.map(|[l, w, _]| (ratio * l.max(w) * 10.0).round() / 10.0)
+}
+
+/// The source this photo already is in the project: same bytes, role and hint.
+pub fn find_existing(
+    dir: &Path,
+    file: &Path,
+    role: &str,
+    hint: Option<&Hint>,
+) -> Result<Option<Source>> {
+    let index = load(dir)?;
+    if index.sources.is_empty() {
+        return Ok(None);
+    }
+    let (bytes, _, _) = read_image(file)?;
+    let sha = format!("{:x}", Sha256::digest(&bytes));
+    Ok(index.sources.into_iter().find(|s| {
+        s.sha256 == sha && s.role == role && s.stone.as_ref().and_then(|f| f.hint.as_ref()) == hint
+    }))
+}
+
+/// What `jdw source set` changes; `None` leaves a value as it is.
+#[derive(Debug, Default)]
+pub struct Change<'a> {
+    pub size_mm: Option<[f64; 3]>,
+    /// Some(true): the size is assumed; Some(false): measured. A new size without it is measured.
+    pub assumed: Option<bool>,
+    pub note: Option<&'a str>,
+}
+
+/// Changes a source's size, whether it is assumed, and its note. The photo and the cut-out are not
+/// touched; the hole's size in millimetres follows the new size. Logged with old and new values.
+pub fn set(dir: &Path, id: &str, change: &Change) -> Result<Source> {
+    if ids::parse_source_id(id).is_none() {
+        return Err(JdwError::new(format!("invalid source id {id:?}")).hint("ids look like S1"));
+    }
+    if change.size_mm.is_none() && change.assumed.is_none() && change.note.is_none() {
+        return Err(JdwError::new("nothing to change")
+            .hint("give --size, --size-assumed, --size-measured or --note"));
+    }
+    if let Some(n) = change.note {
+        check_note(n)?;
+    }
+    let _lock = lock::project(dir)?;
+    let mut index = load(dir)?;
+    let Some(s) = index.sources.iter_mut().find(|s| s.id == id) else {
+        return fail(format!("no source {id} in this project"));
+    };
+    let state = |s: &Source| json!({ "size_mm": s.size_mm, "size_assumed": s.size_assumed, "note": s.note });
+    let old = state(s);
+    if let Some(size) = change.size_mm {
+        s.size_mm = Some(size);
+        s.size_assumed = false;
+    }
+    if let Some(a) = change.assumed {
+        if s.size_mm.is_none() {
+            return Err(JdwError::new(format!("{id} has no size to mark")).hint("give --size too"));
+        }
+        s.size_assumed = a;
+    }
+    if let Some(n) = change.note {
+        s.note = n.to_string();
+    }
+    let size = s.size_mm;
+    if let Some(h) = s.stone.as_mut().and_then(|st| st.hole.as_mut()) {
+        if let Some(ratio) = h["ratio"].as_f64() {
+            h["diameter_mm"] = json!(hole_mm(ratio, size));
+        }
+    }
+    let updated = s.clone();
+    let new = state(&updated);
+    if new == old {
+        return Ok(updated); // already so: nothing to write or log
+    }
+    fsx::write_json(&dir.join("sources").join("index.json"), &index)?;
+    project::log(
+        dir,
+        "source-updated",
+        json!({ "source": id, "old": old, "new": new }),
+    )?;
+    Ok(updated)
 }
 
 /// What the renderer needs to know about each stone source.
@@ -488,7 +654,15 @@ mod tests {
     fn sizes() {
         assert_eq!(parse_size("20x15x7").unwrap(), [20.0, 15.0, 7.0]);
         assert_eq!(parse_size("20 x 15").unwrap(), [20.0, 15.0, 0.0]);
-        assert!(parse_size("20").is_err());
+        // One number is the diameter of a round stone; the thickness is always the third.
+        assert_eq!(parse_size("15").unwrap(), [15.0, 15.0, 0.0]);
+        assert_eq!(parse_size("15x15x4").unwrap(), [15.0, 15.0, 4.0]);
+        let e = parse_size("15x").unwrap_err();
+        assert!(e.hint.unwrap().contains("15x15x4"));
+        assert!(parse_size("0").is_err());
+        assert!(parse_size("").is_err());
+        assert!(parse_size("abc").is_err());
+        assert!(parse_size("501").is_err());
         assert!(parse_size("-1x2").is_err());
         assert!(parse_size("1x2x3x4").is_err());
     }
@@ -638,5 +812,260 @@ mod tests {
             "no hint, no field: as 0.2.0 wrote it"
         );
         assert_eq!(load(&dir).unwrap().sources[0].id, "S1");
+    }
+
+    fn plain(path: &Path, side: u32) {
+        image::RgbImage::from_pixel(side, side, image::Rgb([240, 238, 232]))
+            .save(path)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_photo_with_no_stone_is_not_a_stone() {
+        let root = temp_root("sources-empty");
+        let (dir, _) = project::create(&root, "S", "en", None).unwrap();
+        let photo = root.join("paper.png");
+        plain(&photo, 300);
+        let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        // The defect: confidence 0.0 was accepted without a hint, and --check said so too.
+        let c = check(&dir, &photo, None).unwrap();
+        assert_eq!(c.confidence, 0.0);
+        assert!(!c.accepted && c.overlay.is_file());
+        let e = add(&dir, &photo, "stone", None, "", None).unwrap_err();
+        assert!(
+            e.message.contains("no stone") && e.message.contains("nothing was added"),
+            "{}",
+            e.message
+        );
+        assert!(e.hint.unwrap().contains("--stone cx,cy,rx,ry"));
+        assert!(load(&dir).unwrap().sources.is_empty());
+        assert!(!dir.join("sources/index.json").exists());
+        assert!(!dir.join("sources/S1-cutout.png").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("events.jsonl")).unwrap(),
+            events
+        );
+        // The same picture is fine as a reference: only a stone needs a stone in it.
+        assert_eq!(add(&dir, &photo, "style", None, "", None).unwrap().id, "S1");
+    }
+
+    #[test]
+    fn tiny_images_are_refused() {
+        let root = temp_root("sources-tiny");
+        let (dir, _) = project::create(&root, "S", "en", None).unwrap();
+        let photo = root.join("tiny.png");
+        plain(&photo, 63);
+        for role in ["stone", "style"] {
+            let e = add(&dir, &photo, role, None, "", None).unwrap_err();
+            assert!(e.message.contains("at least 64 px"), "{}", e.message);
+        }
+        assert!(check(&dir, &photo, None).is_err());
+        assert!(load(&dir).unwrap().sources.is_empty());
+        plain(&photo, 64);
+        assert!(add(&dir, &photo, "style", None, "", None).is_ok());
+    }
+
+    #[test]
+    fn set_changes_size_and_note_and_logs_both_values() {
+        let root = temp_root("sources-set");
+        let (dir, _) = project::create(&root, "S", "en", None).unwrap();
+        let photo = root.join("pair.png");
+        pair().save(&photo).unwrap();
+        let left = Hint::parse("0.283,0.5,0.14,0.28", Some("0.283,0.5,0.05,0.1")).unwrap();
+        let s = add(&dir, &photo, "stone", None, "", Some(&left)).unwrap();
+        assert!(!s.size_assumed);
+        let text = std::fs::read_to_string(dir.join("sources/index.json")).unwrap();
+        assert!(!text.contains("size_assumed"), "absent unless assumed");
+        let files = |d: &Path| {
+            (
+                fsx::read(&d.join("sources").join(&s.file)).unwrap(),
+                fsx::read(&d.join("sources/S1-cutout.png")).unwrap(),
+            )
+        };
+        let before = files(&dir);
+
+        let assumed = Change {
+            size_mm: Some([18.0, 18.0, 4.0]),
+            assumed: Some(true),
+            note: None,
+        };
+        let a = set(&dir, "S1", &assumed).unwrap();
+        assert!(a.size_assumed);
+        let mm = a.stone.unwrap().hole.unwrap()["diameter_mm"]
+            .as_f64()
+            .unwrap();
+        assert!((mm - 6.75).abs() < 0.3, "{mm}");
+        assert!(load(&dir).unwrap().sources[0].size_assumed);
+
+        // Measured later: a new size without a flag is a measured one.
+        let measured = Change {
+            size_mm: Some([20.0, 20.0, 5.0]),
+            assumed: None,
+            note: Some("measured with a caliper"),
+        };
+        let m = set(&dir, "S1", &measured).unwrap();
+        assert!(!m.size_assumed);
+        assert_eq!(m.size_mm, Some([20.0, 20.0, 5.0]));
+        let mm = m.stone.unwrap().hole.unwrap()["diameter_mm"]
+            .as_f64()
+            .unwrap();
+        assert!((mm - 7.5).abs() < 0.3, "{mm}");
+        assert_eq!(
+            files(&dir),
+            before,
+            "the photo and the cut-out are not touched"
+        );
+        let (events, _) = project::events(&dir);
+        let ev = events.last().unwrap();
+        assert_eq!(ev["kind"], "source-updated");
+        assert_eq!(ev["source"], "S1");
+        assert_eq!(
+            ev["old"],
+            json!({ "size_mm": [18.0, 18.0, 4.0], "size_assumed": true, "note": "" })
+        );
+        assert_eq!(
+            ev["new"],
+            json!({ "size_mm": [20.0, 20.0, 5.0], "size_assumed": false, "note": "measured with a caliper" })
+        );
+
+        // Refused, and nothing changes.
+        let index = std::fs::read_to_string(dir.join("sources/index.json")).unwrap();
+        let log = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        let long = "x".repeat(501);
+        for (id, change) in [
+            (
+                "S9",
+                Change {
+                    note: Some("x"),
+                    ..Change::default()
+                },
+            ),
+            (
+                "../x",
+                Change {
+                    note: Some("x"),
+                    ..Change::default()
+                },
+            ),
+            ("S1", Change::default()),
+            (
+                "S1",
+                Change {
+                    note: Some(&long),
+                    ..Change::default()
+                },
+            ),
+        ] {
+            assert!(set(&dir, id, &change).is_err(), "{id} {change:?}");
+        }
+        // The same values again: no new event.
+        set(&dir, "S1", &measured).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("sources/index.json")).unwrap(),
+            index
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("events.jsonl")).unwrap(),
+            log
+        );
+        assert!(check_note(&"ọ".repeat(500)).is_ok());
+
+        // A source without a size cannot be marked assumed.
+        let plain_photo = root.join("jade.png");
+        write_png(&plain_photo);
+        add(&dir, &plain_photo, "stone", None, "", None).unwrap();
+        let e = set(
+            &dir,
+            "S2",
+            &Change {
+                assumed: Some(true),
+                ..Change::default()
+            },
+        )
+        .unwrap_err();
+        assert!(e.message.contains("no size"));
+    }
+
+    #[test]
+    fn the_same_photo_again_is_found() {
+        let root = temp_root("sources-again");
+        let (dir, _) = project::create(&root, "S", "en", None).unwrap();
+        let photo = root.join("jade.png");
+        write_png(&photo);
+        assert!(find_existing(&dir, &photo, "stone", None)
+            .unwrap()
+            .is_none());
+        add(
+            &dir,
+            &photo,
+            "stone",
+            Some([20.0, 15.0, 7.0]),
+            "first",
+            None,
+        )
+        .unwrap();
+        let again = find_existing(&dir, &photo, "stone", None).unwrap().unwrap();
+        assert_eq!((again.id.as_str(), again.note.as_str()), ("S1", "first"));
+        // Another role or another hint is another source.
+        assert!(find_existing(&dir, &photo, "style", None)
+            .unwrap()
+            .is_none());
+        let hint = Hint::parse("0.5,0.5,0.25,0.37", None).unwrap();
+        assert!(find_existing(&dir, &photo, "stone", Some(&hint))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn a_tampered_index_is_refused() {
+        let root = temp_root("sources-tampered");
+        let (dir, _) = project::create(&root, "S", "en", None).unwrap();
+        let photo = root.join("jade.png");
+        write_png(&photo);
+        let s = add(&dir, &photo, "stone", None, "", None).unwrap();
+        let f = dir.join("sources").join("index.json");
+        let good = std::fs::read_to_string(&f).unwrap();
+        let two = {
+            let mut v: serde_json::Value = serde_json::from_str(&good).unwrap();
+            let first = v["sources"][0].clone();
+            v["sources"].as_array_mut().unwrap().push(first);
+            v.to_string()
+        };
+        for (bad, why) in [
+            (
+                good.replace(&s.file, "../../../secret.txt"),
+                "not a stored photo name",
+            ),
+            (
+                good.replace(&s.file, "/etc/passwd"),
+                "not a stored photo name",
+            ),
+            (good.replace("\"S1\"", "\"../x\""), "not a source id"),
+            (
+                good.replace("S1-cutout.png", "../../x.png"),
+                "not its cut-out",
+            ),
+            (
+                good.replace("S1-cutout.png", "S2-cutout.png"),
+                "not its cut-out",
+            ),
+            (two, "used twice"),
+        ] {
+            std::fs::write(&f, bad).unwrap();
+            let e = load(&dir).unwrap_err();
+            assert!(e.message.contains(why), "{}", e.message);
+            assert!(render_info(&dir).is_err());
+            assert!(set(
+                &dir,
+                "S1",
+                &Change {
+                    note: Some("x"),
+                    ..Change::default()
+                }
+            )
+            .is_err());
+        }
+        std::fs::write(&f, good).unwrap();
+        assert_eq!(load(&dir).unwrap().sources.len(), 1);
     }
 }

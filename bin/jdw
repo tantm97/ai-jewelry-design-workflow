@@ -3,7 +3,8 @@
 # Runs, in order: $JDW_BIN; a development build in native/target; the installed binary for this
 # plugin version (<jdw home>/bin/<version>/jdw, jdw home = $JDW_HOME or ~/.config/jdw); otherwise
 # downloads that binary from the GitHub release, checks it against SHA256SUMS, installs it and
-# runs it. A hook never downloads: without a binary it exits 0 so the user's prompt goes through.
+# runs it. A hook never downloads and always exits 0, whatever the binary does, so the user's prompt
+# goes through.
 set -u
 REPO="tantm97/ai-jewelry-design-workflow"
 SELF=$0
@@ -12,15 +13,32 @@ while [ -L "$SELF" ]; do
   case "$LINK" in /*) SELF=$LINK ;; *) SELF=$(dirname -- "$SELF")/$LINK ;; esac
 done
 ROOT=$(CDPATH= cd -- "$(dirname -- "$SELF")/.." && pwd)
-export JDW_PLUGIN_DIR="$ROOT"
 
-if [ -n "${JDW_BIN:-}" ] && [ -x "$JDW_BIN" ]; then exec "$JDW_BIN" "$@"; fi
+HOOK=0
+if [ "${1:-}" = hook ]; then HOOK=1; fi
+# Runs the binary. A hook's exit code is never passed on: a non-zero one could block the prompt.
+run() {
+  BIN=$1
+  shift
+  if [ "$HOOK" = 1 ]; then
+    "$BIN" "$@"
+    exit 0
+  fi
+  exec "$BIN" "$@"
+}
+
+if [ -n "${JDW_BIN:-}" ] && [ -x "$JDW_BIN" ]; then run "$JDW_BIN" "$@"; fi
 for B in "$ROOT/native/target/release/jdw" "$ROOT/native/target/debug/jdw" \
          "$ROOT/native/target/release/jdw.exe" "$ROOT/native/target/debug/jdw.exe"; do
-  if [ -f "$B" ] && [ -x "$B" ]; then exec "$B" "$@"; fi
+  if [ -f "$B" ] && [ -x "$B" ]; then run "$B" "$@"; fi
 done
 
 VER=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/.claude-plugin/plugin.json" | head -n 1)
+if [ -z "$VER" ]; then
+  echo "jdw: could not read the plugin version from $ROOT/.claude-plugin/plugin.json; nothing was downloaded" >&2
+  if [ "$HOOK" = 1 ]; then exit 0; fi
+  exit 1
+fi
 HOME_DIR=${JDW_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/jdw}
 case "$(uname -s)" in
   Darwin) OS=darwin; EXT="" ;;
@@ -34,9 +52,9 @@ case "$(uname -m)" in
   *) ARCH=unknown ;;
 esac
 DEST="$HOME_DIR/bin/$VER/jdw$EXT"
-if [ -f "$DEST" ] && [ -x "$DEST" ]; then exec "$DEST" "$@"; fi
+if [ -f "$DEST" ] && [ -x "$DEST" ]; then run "$DEST" "$@"; fi
 
-if [ "${1:-}" = hook ]; then
+if [ "$HOOK" = 1 ]; then
   echo "jdw: hook skipped (the jdw binary is not installed yet; it installs on the first jdw command)" >&2
   exit 0
 fi
@@ -51,8 +69,8 @@ URL="https://github.com/$REPO/releases/download/v$VER"
 TMP="$HOME_DIR/bin/.download-$$"
 mkdir -p "$TMP" || exit 1
 fetch() {
-  if command -v curl >/dev/null 2>&1; then curl -fsSL --retry 2 -o "$2" "$1"
-  elif command -v wget >/dev/null 2>&1; then wget -q -O "$2" "$1"
+  if command -v curl >/dev/null 2>&1; then curl -fsSL --retry 2 --connect-timeout 15 --max-time 300 -o "$2" "$1"
+  elif command -v wget >/dev/null 2>&1; then wget -q -T 15 -O "$2" "$1"
   else echo "jdw: need curl or wget to download the binary" >&2; return 1; fi
 }
 sha() {

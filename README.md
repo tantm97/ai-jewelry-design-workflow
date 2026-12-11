@@ -39,10 +39,19 @@ Just talk to Claude:
 
 > Make necklaces and bracelets with this jade donut, then product photos of the ones I pick.
 
-Claude asks once whether you prefer English or Tiếng Việt, plans six concepts by default
-(4, 8, 12 or any number on request), renders them, has them reviewed, and opens the gallery. In the
-gallery: open a design, rotate it in 3D, compare up to four, select, approve, reject, comment, then
-**Send to Claude** and type anything in Claude Code: your feedback arrives with your message.
+Claude asks once whether you prefer English or Tiếng Việt, tells you what it sees in your stone and
+which concepts it plans (six by default; 4, 8, 12 or any number on request), then renders them, has
+them reviewed, and opens the gallery. In the gallery: open a design, rotate it in 3D, compare up to
+four, shortlist, approve, reject, comment, then press **Send to Claude** (**Gửi cho Claude** in a
+Vietnamese project) and type anything in Claude Code: your feedback arrives with your message. The
+gallery asks you to confirm an approval and shows a banner until your feedback has reached Claude.
+
+What you ask for decides the next round: a new brief gives a new set of distinct concepts; one change
+("thinner bail on 02") gives that one design with only that change; a fusion gives one faithful
+fusion and at most two alternates; "more like 02" gives variations of 02; other materials give the
+same shape in those materials. A shortlist is not an instruction: Claude asks what to do with it.
+An approved design never changes; a change to it is a new design. After an approval Claude offers to
+export the design package (in your language, with the stone data and your decisions).
 
 Every concept is a complete piece (chain, cord or band included) whose parts all touch: a part that
 would float is caught before you see it. A stone with a hole (donut, bi, bead) is threaded: a chain
@@ -60,7 +69,18 @@ The gallery shows which images are waiting, being rendered, done or failed, and 
 at the stone, `jdw` finds its exact edge in the photo, and Claude checks the outline before using it.
 When stones touch each other the edge between them is often unclear; Claude says so and may ask for a
 photo with the stone apart. The best results still come from a plain, evenly lit background, the whole
-stone in frame, straight from the front. Give its size (for example "22 x 17 x 7 mm") if you know it.
+stone in frame, straight from the front. Give its size (for example "22 x 17 x 7 mm") if you know it:
+otherwise Claude assumes one, says so, and marks it as assumed on every design. Only `jdw` processes
+your photo; the original file is never edited.
+
+## Settings
+
+- **Fewer permission prompts (optional, your choice).** Claude Code asks before each `jdw` command.
+  To allow them all in one project, add `"Bash(jdw:*)"` to `permissions.allow` in that project's
+  `.claude/settings.json`. The plugin and Claude never write that file for you.
+- `JDW_PROJECTS=<folder>`: where projects are kept (default `./jewelry-projects` in the folder Claude
+  Code runs in).
+- `JDW_BROWSER=<path>`: the browser used for rendering, when the one you want is not found by itself.
 
 ## What it is not
 
@@ -78,6 +98,7 @@ approximated.
 jewelry-projects/<project>/
   project.json, events.jsonl      project and its full history
   sources/                        your original images (unchanged) and stone cut-outs
+  drafts/round-<n>/, drafts/previews/   concept drafts and their preview images, before a round is added
   rounds/<n>/concepts/            one JSON per concept (never overwritten)
   rounds/<n>/renders/             PNG renders
   rounds/<n>/showcase/            product images (PNG + a JSON note each, never overwritten)
@@ -91,11 +112,12 @@ jewelry-projects/<project>/
 cd native && cargo build                       # the jdw binary (Rust 1.100.0, pinned)
 cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --check
 npm test                                       # renderer tests (Node.js 22+, dev only)
+claude plugin validate .                       # the plugin manifest, skill and agent
 claude --plugin-dir .                          # try the plugin from this checkout
 ```
 
 `JDW_PLUGIN_ROOT=<checkout>` makes `jdw` read the renderer and gallery files from disk instead of
-the copies embedded in the binary. `JDW_BROWSER` points rendering at a specific browser.
+the copies embedded in the binary (the development override).
 
 ## Licence
 

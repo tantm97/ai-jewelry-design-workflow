@@ -2,21 +2,31 @@
 // stone ({ "photo": "S1" }) or a custom colour ({ "color": "#c33", "kind": "enamel" }).
 import * as THREE from 'three';
 
-const METALS = {
+// Metals. White metals are bright and told apart by their cast: silver the lightest and neutral,
+// platinum cool, white gold slightly warm; rose gold is a pale pink, not copper. `draft` is how much
+// of the light tent a draft render lets the metal reflect: a white metal mirrors the tent, so a dim
+// tent draws it gunmetal grey.
+export const METALS = {
   'gold-18k-yellow': { color: 0xf8da84, roughness: 0.17 },
-  'gold-18k-rose': { color: 0xeaa58a, roughness: 0.16 },
-  'gold-18k-white': { color: 0xdedcd6, roughness: 0.13 },
+  'gold-18k-rose': { color: 0xf4c9bb, roughness: 0.17, draft: 1.25 },
+  'gold-18k-white': { color: 0xf0eadc, roughness: 0.2, draft: 1.7 },
   'gold-14k-yellow': { color: 0xf0d8a0, roughness: 0.17 },
   'gold-24k': { color: 0xfac84a, roughness: 0.16 },
-  platinum: { color: 0xd5d6d6, roughness: 0.12 },
-  'silver-925': { color: 0xebebeb, roughness: 0.18 },
+  platinum: { color: 0xe4e8ee, roughness: 0.2, draft: 1.7 },
+  'silver-925': { color: 0xf8f8f6, roughness: 0.22, draft: 1.7 },
 };
 
+/** Relative luminance (0 to 1) of an sRGB colour given as 0xrrggbb or '#rrggbb'. */
+export function luminance(colour) {
+  const c = new THREE.Color(colour); // linear components
+  return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+}
+
 // Jade presets: two colours mixed by noise, plus how much light passes through.
-const JADES = {
+export const JADES = {
   'jade-apple-green': { a: '#1f8a3a', b: '#8fd49a', translucency: 0.35 },
   'jade-imperial-green': { a: '#0b6b2b', b: '#2fae4e', translucency: 0.45 },
-  'jade-icy': { a: '#dfeee8', b: '#f7fbf9', translucency: 0.75 },
+  'jade-icy': { a: '#cfe6dc', b: '#eef7f2', translucency: 0.75 },
   'jade-lavender': { a: '#9b83c4', b: '#d6c8ec', translucency: 0.35 },
   'jade-yellow': { a: '#c9a227', b: '#ecd77a', translucency: 0.3 },
   'jade-honey': { a: '#b8742a', b: '#e6b26b', translucency: 0.35 },
@@ -27,7 +37,7 @@ const JADES = {
   'nephrite-green': { a: '#2d5a32', b: '#4f7d4c', translucency: 0.12 },
 };
 
-const GEMS = {
+export const GEMS = {
   diamond: { color: 0xf4f6f8, transmission: 0.82, ior: 2.42, dispersion: 0.6, roughness: 0, attenuation: 0xb8c4cc },
   ruby: { color: 0xd0103a, transmission: 0.85, ior: 1.77, roughness: 0, attenuation: 0x9a0020 },
   sapphire: { color: 0x1d3fbf, transmission: 0.85, ior: 1.77, roughness: 0, attenuation: 0x0a1f8a },
@@ -41,6 +51,24 @@ const OPAQUE = {
   coral: { color: 0xe0583f, roughness: 0.3, clearcoat: 0.5 },
   amber: { color: 0xd88a1c, roughness: 0.1, transmission: 0.5, ior: 1.54, attenuation: 0xa05a00 },
 };
+
+// How much the path tracer may lift a dark jade's body colour (see tracedJade).
+const TRACED_JADE_LIFT = 2;
+
+/**
+ * The colour the path tracer uses for a jade preset's colour `c`. A draft lights jade with a key light,
+ * sheen and a little of the scene behind it; the path tracer has only the body colour, which a dark
+ * preset (imperial green) leaves nearly black. Every colour of the preset is lifted by the same factor
+ * (so its hue and pattern stay), until the lighter of its two main colours is a bright body.
+ */
+export function tracedJade(c, jade) {
+  const lightest = new THREE.Color(jade.b);
+  const lift = THREE.MathUtils.clamp(0.9 / Math.max(lightest.r, lightest.g, lightest.b), 1, TRACED_JADE_LIFT);
+  const out = new THREE.Color(c).multiplyScalar(lift);
+  return out.setRGB(Math.min(1, out.r), Math.min(1, out.g), Math.min(1, out.b));
+}
+// Share of a jade preset's `translucency` that becomes transmission in a draft.
+const JADE_TRANSMISSION = 0.2;
 
 const CORDS = { red: 0xc2131f, black: 0x161616, brown: 0x5a3820, gold: 0xc9a34a, green: 0x1f5a35, white: 0xeeeeea };
 
@@ -165,7 +193,22 @@ export function createMaterials(photos, error) {
 
   function metal(name) {
     const m = METALS[name];
-    return new THREE.MeshPhysicalMaterial({ color: m.color, metalness: 1, roughness: m.roughness, clearcoat: 0.2 });
+    const mat = new THREE.MeshPhysicalMaterial({ color: m.color, metalness: 1, roughness: m.roughness, clearcoat: 0.2 });
+    mat.userData.draftEnv = m.draft ?? 1;
+    return mat;
+  }
+
+  /**
+   * A small stone (halo, accent, accent row): bright mirror facets in the gem's colour. At one to
+   * three millimetres a transmissive stone is a few pixels that show whatever lies behind it: grey in
+   * a draft, black in a path-traced image. Facets that mirror the light read as brilliance in both.
+   */
+  function melee(name) {
+    const tint = new THREE.Color(GEMS[name].color).lerp(new THREE.Color(0xffffff), name === 'diamond' ? 1 : 0.25);
+    const mat = new THREE.MeshPhysicalMaterial({ color: tint, metalness: 1, roughness: 0.05, flatShading: true });
+    mat.userData.draftEnv = 2.2;
+    mat.userData.melee = name;
+    return mat;
   }
 
   function jade(name) {
@@ -174,12 +217,17 @@ export function createMaterials(photos, error) {
     // renderer colours jade in 3D below so that the colour does not streak along a stone's sides.
     const map = noiseTexture([j.a, j.b, j.c].filter(Boolean), seed++);
     const base = new THREE.Color(j.a).lerp(new THREE.Color(j.b), 0.5);
+    // Little transmission: a stone that lets the scene behind it through takes its colour from the
+    // scene (white in a draft, dark in a path-traced image) instead of from the preset.
     const m = new THREE.MeshPhysicalMaterial({
       color: map ? 0xffffff : base, map, roughness: 0.07, clearcoat: 1, clearcoatRoughness: 0.04, ior: 1.66,
-      transmission: j.translucency * 0.6, thickness: 1.5, attenuationColor: base, attenuationDistance: 2,
+      transmission: j.translucency * JADE_TRANSMISSION, thickness: 1.5, attenuationColor: base, attenuationDistance: 2,
       sheen: 0.3, sheenColor: new THREE.Color(j.b),
     });
     m.userData.jade = { name, ...j };
+    // The colour map of the path-traced image (made when one is traced): the same pattern, lifted.
+    const mapSeed = seed - 1;
+    m.userData.tracedMap = () => noiseTexture([j.a, j.b, j.c].filter(Boolean).map((c) => `#${tracedJade(c, j).getHexString()}`), mapSeed);
     solidNoise(m, [j.a, j.b, j.c ?? j.b], seed);
     return m;
   }
@@ -260,7 +308,8 @@ export function createMaterials(photos, error) {
         });
       }
     } else if (s && typeof s === 'object') {
-      if (typeof s.photo === 'string') m = photo(s.photo, typeof s.fill === 'string' && /^#[0-9a-fA-F]{6}$/.test(s.fill) ? s.fill : null, s.lit === true, s.fade === true);
+      if (typeof s.melee === 'string' && Object.hasOwn(GEMS, s.melee)) m = melee(s.melee);
+      else if (typeof s.photo === 'string') m = photo(s.photo, typeof s.fill === 'string' && /^#[0-9a-fA-F]{6}$/.test(s.fill) ? s.fill : null, s.lit === true, s.fade === true);
       else if (typeof s.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(s.color)) {
         const metallic = s.kind === 'metal';
         if (s.kind === 'stone-rim') {
@@ -286,3 +335,30 @@ export function createMaterials(photos, error) {
 }
 
 export { CORDS };
+
+/** The material of a small stone: bright facets for a gem preset, the ordinary material otherwise. */
+export function meleeSpec(gem) {
+  const name = gem ?? 'diamond';
+  return typeof name === 'string' && Object.hasOwn(GEMS, name) ? { melee: name } : name;
+}
+
+/**
+ * The material the path tracer draws in place of `m` (a material made here): no clearcoat (it renders
+ * black in this version of the path tracer), finite attenuation, and jade without transmission, so
+ * that a preset has the colour of its draft instead of the colour of what lies behind the stone.
+ */
+export function tracedMaterial(m) {
+  if (!m.isMeshPhysicalMaterial) return m;
+  const c = m.clone();
+  if (c.clearcoat > 0) { c.roughness = Math.min(c.roughness, Math.max(0.03, c.clearcoatRoughness)); c.clearcoat = 0; }
+  if (!Number.isFinite(c.attenuationDistance)) c.attenuationDistance = 1e4;
+  if (m.userData.jade) {
+    c.transmission = 0;
+    c.sheen = 0;
+    const map = m.userData.tracedMap?.();
+    if (map) c.map = map;
+    else c.color.copy(tracedJade(new THREE.Color(m.userData.jade.a).lerp(new THREE.Color(m.userData.jade.b), 0.5), m.userData.jade));
+  }
+  c.onBeforeCompile = () => {};
+  return c;
+}

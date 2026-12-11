@@ -1,15 +1,18 @@
 //! Gallery feedback: what the user selected, approved, rejected and wrote. Saved per round in
-//! rounds/<n>/feedback/<seq>.json and delivered to Claude once by the prompt hook.
+//! rounds/<n>/feedback/<seq>.json and delivered to Claude by the prompt hook: printed first, marked
+//! delivered only after that.
 
 use crate::clock;
 use crate::error::{fail, JdwError, Result};
 use crate::fsx;
 use crate::ids;
+use crate::lock;
 use crate::project;
 use crate::showcase;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -67,14 +70,24 @@ pub fn submit(dir: &Path, body: &[u8]) -> Result<Saved> {
     }
     let sub: Submission = serde_json::from_slice(body)?;
     let _one_at_a_time = SUBMITTING.lock();
+    let _lock = crate::lock::project(dir)?;
     let round = project::load_round(dir, sub.round)?;
     if sub.items.len() > 400 || sub.note.chars().count() > 5000 {
         return fail("too many items or the note is too long");
     }
     let decided = project::decisions(dir);
+    // Whole or not at all: everything is checked before the first decision is recorded and the
+    // feedback is saved, so a refused body records nothing.
+    let mut named = BTreeSet::new();
     for it in &sub.items {
         if !round.concepts.contains(&it.id) {
             return fail(format!("{} is not a concept of round {}", it.id, sub.round));
+        }
+        if !named.insert(it.id.as_str()) {
+            return fail(format!(
+                "{} is named twice in one submission; nothing was recorded",
+                it.id
+            ));
         }
         if it.comment.chars().count() > 2000 {
             return fail(format!("the comment on {} is too long", it.id));
@@ -90,6 +103,17 @@ pub fn submit(dir: &Path, body: &[u8]) -> Result<Saved> {
             Some("reject") => {}
             Some(other) => return fail(format!("unknown decision {other:?}")),
         }
+        // What recording the decision would refuse is refused here, before anything is written.
+        if it.decision.is_some()
+            && ids::concept_path(dir, &it.id).map(|p| p.is_file()) != Some(true)
+        {
+            return fail(format!("no concept {} in this project", it.id));
+        }
+    }
+    if sub.items.iter().all(says_nothing) && sub.note.trim().is_empty() {
+        return fail(
+            "nothing to send: select, approve or reject a design, comment, ask for a photo or write a note",
+        );
     }
     check_photos(dir, &sub)?;
     let fdir = folder(dir, sub.round);
@@ -119,20 +143,106 @@ pub fn submit(dir: &Path, body: &[u8]) -> Result<Saved> {
     if path.exists() {
         return fail("feedback file already exists; send again");
     }
-    fsx::write_json(&path, &saved)?;
+    fsx::create_dir(&fdir)?;
     for it in &saved.items {
         match it.decision.as_deref() {
-            Some("approve") => project::decide(dir, &it.id, true, "gallery", &it.comment)?,
-            Some("reject") => project::decide(dir, &it.id, false, "gallery", &it.comment)?,
+            Some("approve") => project::decide_locked(dir, &it.id, true, "gallery", &it.comment)?,
+            Some("reject") => project::decide_locked(dir, &it.id, false, "gallery", &it.comment)?,
             _ => {}
         }
     }
+    fsx::write_json(&path, &saved)?;
     project::log(
         dir,
         "feedback-sent",
         json!({ "round": saved.round, "seq": seq }),
     )?;
     Ok(saved)
+}
+
+/// An item that carries no selection, decision, comment or photo request.
+fn says_nothing(it: &Item) -> bool {
+    !it.selected && it.decision.is_none() && it.comment.trim().is_empty() && it.showcase.is_empty()
+}
+
+/// The last decision on a concept, as the events tell it.
+#[derive(Debug, Clone, Serialize)]
+pub struct Decision {
+    /// "approved" or "rejected".
+    pub decision: String,
+    /// "gallery" or "command".
+    pub by: String,
+    pub ts: String,
+    pub note: String,
+    /// The concept's content hash recorded with the decision, when there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+}
+
+/// The decision in force on each concept with who made it and when. An approval is final: events
+/// after it do not change it.
+pub fn decision_records(dir: &Path) -> BTreeMap<String, Decision> {
+    let mut out: BTreeMap<String, Decision> = BTreeMap::new();
+    for ev in project::events(dir).0 {
+        if ev["kind"] != "decision" {
+            continue;
+        }
+        let (Some(c), Some(d)) = (ev["concept"].as_str(), ev["decision"].as_str()) else {
+            continue;
+        };
+        if out.get(c).is_some_and(|x| x.decision == "approved") {
+            continue;
+        }
+        let text = |k: &str| ev[k].as_str().unwrap_or("").to_string();
+        out.insert(
+            c.to_string(),
+            Decision {
+                decision: d.to_string(),
+                by: text("by"),
+                ts: text("ts"),
+                note: text("note"),
+                hash: ev["hash"].as_str().map(String::from),
+            },
+        );
+    }
+    out
+}
+
+/// `jdw decide`: records a decision the user asked for in the chat and reports the one before it.
+/// A rejection the user made in the gallery is only overturned when asked for explicitly.
+pub fn decide_by_command(
+    dir: &Path,
+    concept: &str,
+    approve: bool,
+    note: &str,
+    overturn: bool,
+) -> Result<Value> {
+    if note.chars().count() > 2000 {
+        return fail("the note is too long (2000 characters at most)");
+    }
+    let _lock = lock::project(dir)?;
+    let previous = decision_records(dir).remove(concept);
+    let was = previous.as_ref().map(|p| p.decision.as_str());
+    if approve && !overturn && was == Some("rejected") {
+        if let Some(p) = previous.as_ref().filter(|p| p.by == "gallery") {
+            return Err(JdwError::new(format!(
+                "{concept} was rejected by the user in the gallery ({}); nothing was changed",
+                p.ts
+            ))
+            .hint("if the user now asks to approve it, run again with --overturn"));
+        }
+    }
+    project::decide_locked(dir, concept, approve, "command", note)?;
+    let mut out = json!({
+        "concept": concept,
+        "decision": if approve { "approved" } else { "rejected" },
+        "previous": previous,
+    });
+    if approve && was == Some("approved") {
+        out["unchanged"] = json!(true);
+        out["note"] = json!("it was approved already; the first approval stands");
+    }
+    Ok(out)
 }
 
 /// Checks the product photos a submission asks for.
@@ -188,6 +298,33 @@ fn saved(dir: &Path, round: u32) -> Vec<(PathBuf, Saved)> {
                 eprintln!("jdw: skipped {}: {e}", f.display());
                 None
             }
+        })
+        .collect()
+}
+
+/// A comment the user sent on a concept from the gallery.
+#[derive(Debug, Clone)]
+pub struct Comment {
+    pub sent: String,
+    pub text: String,
+}
+
+/// Every comment the user sent on a concept, oldest first.
+pub fn comments_on(dir: &Path, concept: &str) -> Vec<Comment> {
+    let Some((round, _)) = ids::parse_concept_id(concept) else {
+        return Vec::new();
+    };
+    saved(dir, round)
+        .into_iter()
+        .flat_map(|(_, s)| {
+            let sent = s.sent;
+            s.items
+                .into_iter()
+                .filter(|i| i.id == concept && !i.comment.trim().is_empty())
+                .map(move |i| Comment {
+                    sent: sent.clone(),
+                    text: i.comment,
+                })
         })
         .collect()
 }
@@ -276,29 +413,65 @@ pub fn open_photos(dir: &Path) -> Vec<Value> {
 }
 
 pub fn mark_delivered(path: &Path, saved: &Saved) -> Result<()> {
+    // <project>/rounds/<n>/feedback/<seq>.json
+    let _lock = path
+        .ancestors()
+        .nth(4)
+        .map(crate::lock::project)
+        .transpose()?;
     let mut s = saved.clone();
     s.delivered = true;
     fsx::write_json(path, &s)
 }
 
-/// Plain-language summary for Claude's context.
-pub fn summarize(project_id: &str, s: &Saved) -> String {
+/// Records that a feedback was given to Claude: marks the file, then logs who delivered it.
+pub fn deliver(
+    dir: &Path,
+    path: &Path,
+    saved: &Saved,
+    by: &str,
+    session: Option<&str>,
+) -> Result<()> {
+    mark_delivered(path, saved)?;
+    let mut ev = json!({ "round": saved.round, "seq": saved.seq, "by": by });
+    if let Some(s) = session {
+        ev["session_id"] = json!(s);
+    }
+    project::log(dir, "feedback-delivered", ev)
+}
+
+/// Plain-language summary for Claude's context. The file may have been edited: only concept ids of
+/// its round and known scenes are shown. `adds_to` is the time an earlier feedback of the same
+/// round, printed just before this one, was sent.
+pub fn summarize(dir: &Path, project_id: &str, s: &Saved, adds_to: Option<&str>) -> String {
+    let listed = project::load_round(dir, s.round).ok().map(|r| r.concepts);
+    let items: Vec<&Item> = s
+        .items
+        .iter()
+        .filter(|i| {
+            ids::parse_concept_id(&i.id).is_some_and(|(r, _)| r == s.round)
+                && listed.as_ref().is_none_or(|l| l.contains(&i.id))
+        })
+        .collect();
     let pick = |f: &dyn Fn(&Item) -> bool| -> Vec<String> {
-        s.items
+        items
             .iter()
             .filter(|i| f(i))
             .map(|i| i.id.clone())
             .collect()
     };
-    let mut lines = vec![format!(
-        "Project {project_id}, round {} (sent {}):",
-        s.round, s.sent
-    )];
+    let mut lines = vec![match adds_to {
+        None => format!("Project {project_id}, round {} (sent {}):", s.round, s.sent),
+        Some(earlier) => format!(
+            "Project {project_id}, round {} (sent {}; it adds to the feedback above, sent {earlier}: both apply):",
+            s.round, s.sent
+        ),
+    }];
     let sel = pick(&|i| i.selected);
     let app = pick(&|i| i.decision.as_deref() == Some("approve"));
     let rej = pick(&|i| i.decision.as_deref() == Some("reject"));
     if !sel.is_empty() {
-        lines.push(format!("- Selected: {}", sel.join(", ")));
+        lines.push(format!("- Shortlisted: {}", sel.join(", ")));
     }
     if !app.is_empty() {
         lines.push(format!("- Approved (final): {}", app.join(", ")));
@@ -306,15 +479,24 @@ pub fn summarize(project_id: &str, s: &Saved) -> String {
     if !rej.is_empty() {
         lines.push(format!("- Rejected: {}", rej.join(", ")));
     }
-    // First, so that shortening a long text never drops them. The file may have been edited: only
-    // known scenes and valid ids go into a command.
+    // First, so that shortening a long text never drops them.
     let mut commands = Vec::new();
-    for i in &s.items {
-        let scenes: Vec<&str> = showcase::SCENES
+    let mut made = Vec::new();
+    for i in &items {
+        // A photo made after the request answers it.
+        let answered = |scene: &str| {
+            showcase::record(dir, &i.id, scene)
+                .is_some_and(|r| r.state == "done" && r.created >= s.sent)
+        };
+        let asked: Vec<&str> = showcase::SCENES
             .into_iter()
             .filter(|k| i.showcase.iter().any(|x| x == k))
             .collect();
-        if scenes.is_empty() || ids::parse_concept_id(&i.id).is_none() {
+        let (done, scenes): (Vec<&str>, Vec<&str>) = asked.into_iter().partition(|k| answered(k));
+        if !done.is_empty() {
+            made.push(format!("{} in {}", i.id, done.join(", ")));
+        }
+        if scenes.is_empty() {
             continue;
         }
         lines.push(format!(
@@ -335,13 +517,56 @@ pub fn summarize(project_id: &str, s: &Saved) -> String {
         );
         lines.extend(commands);
     }
-    for i in s.items.iter().filter(|i| !i.comment.trim().is_empty()) {
+    if !made.is_empty() {
+        lines.push(format!(
+            "- Product photos asked for and already made (nothing to do): {}",
+            made.join("; ")
+        ));
+    }
+    for i in items.iter().filter(|i| !i.comment.trim().is_empty()) {
         lines.push(format!("- {}: {}", i.id, quote(&i.comment)));
     }
     if !s.note.trim().is_empty() {
         lines.push(format!("- Note: {}", quote(&s.note)));
     }
     lines.join("\n")
+}
+
+/// The pending feedback of a project, oldest first, each with its summary. A feedback that follows
+/// another of the same round says that it adds to it.
+pub fn pending_summaries(dir: &Path, project_id: &str) -> Vec<(PathBuf, Saved, String)> {
+    let mut earlier: Option<(u32, String)> = None;
+    pending(dir)
+        .into_iter()
+        .map(|(path, s)| {
+            let adds_to = earlier
+                .as_ref()
+                .filter(|(round, _)| *round == s.round)
+                .map(|(_, sent)| sent.as_str());
+            let text = summarize(dir, project_id, &s, adds_to);
+            earlier = Some((s.round, s.sent.clone()));
+            (path, s, text)
+        })
+        .collect()
+}
+
+/// The most recent feedback of the newest round that has one, delivered or not, for a session that
+/// needs to read it again. Changes nothing.
+pub fn last(dir: &Path, project_id: &str) -> Option<Value> {
+    let (path, s) = project::rounds(dir)
+        .iter()
+        .rev()
+        .find_map(|r| saved(dir, r.n).pop())?;
+    let delivery = project::events(dir).0.into_iter().rev().find(|ev| {
+        ev["kind"] == "feedback-delivered" && ev["round"] == s.round && ev["seq"] == s.seq
+    });
+    Some(json!({
+        "summary": summarize(dir, project_id, &s, None),
+        "delivered": s.delivered,
+        "delivery": delivery,
+        "file": path,
+        "feedback": s,
+    }))
 }
 
 /// The text on one line in quotes. JSON quoting, because Rust's escapes the combining accents of
@@ -366,30 +591,118 @@ fn shorten(text: String, limit: usize, file: &Path) -> String {
     format!("{}{tail}", &text[..end])
 }
 
+/// A feedback about to be printed: its project folder, file and content.
+struct Printed {
+    dir: PathBuf,
+    path: PathBuf,
+    saved: Saved,
+}
+
 /// The pending feedback of all projects that fits one message, with the files it came from.
-fn collect(root: &Path, projects: &[project::Project]) -> (Vec<String>, Vec<(PathBuf, Saved)>) {
+fn collect(root: &Path, projects: &[project::Project]) -> (Vec<String>, Vec<Printed>) {
     let (mut blocks, mut files) = (Vec::new(), Vec::new());
     let mut used = 0;
     for p in projects {
-        for (path, saved) in pending(&root.join(&p.id)) {
-            let text = shorten(summarize(&p.id, &saved), HOOK_LIMIT, &path);
+        let dir = root.join(&p.id);
+        for (path, saved, text) in pending_summaries(&dir, &p.id) {
+            let text = shorten(text, HOOK_LIMIT, &path);
             if used + text.len() > HOOK_LIMIT {
                 return (blocks, files); // the rest goes with the next message
             }
             used += text.len();
             blocks.push(text);
-            files.push((path, saved));
+            files.push(Printed {
+                dir: dir.clone(),
+                path,
+                saved,
+            });
         }
     }
     (blocks, files)
 }
 
-/// The UserPromptSubmit hook: prints pending feedback once, then marks it delivered.
+const HOOK_OPENING: &str = "[jewelry-design] The user sent feedback from the design gallery. Use the jewelry-design skill (read references/refinement.md) to act on it. Approvals are final. A selection is a shortlist, not an instruction: confirm it and ask what to do with it unless a comment or note says.";
+
+/// The session id Claude Code gives the hook, kept only when it looks like one.
+fn session_id(input: &Value) -> Option<String> {
+    input["session_id"]
+        .as_str()
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 100
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+        .map(String::from)
+}
+
+/// The process's real standard output. The standard library's handle reports success when the
+/// output is closed (a closed output is reopened on the null device when the program starts); this
+/// one reports an error for a closed or discarded output, so nothing is taken as printed that was
+/// not.
+pub fn real_stdout() -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::MetadataExt;
+        let file = std::fs::File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
+        let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+        if let (Ok(out), Ok(null)) = (file.metadata(), std::fs::metadata("/dev/null")) {
+            if id(out) == id(null) {
+                return Err(std::io::Error::other(
+                    "the output is closed or goes to the null device",
+                ));
+            }
+        }
+        file
+    };
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::io::AsHandle;
+        std::fs::File::from(std::io::stdout().as_handle().try_clone_to_owned()?)
+    };
+    Ok(file)
+}
+
+/// Writes all of `text` to the real standard output, or says why it could not.
+pub fn print_checked(text: &str) -> std::io::Result<()> {
+    let mut out = real_stdout()?;
+    out.write_all(text.as_bytes())?;
+    out.flush()
+}
+
+/// Prints the pending feedback of the projects in `root` to `out`, and only when all of it was
+/// written and flushed marks it delivered. Returns how many feedbacks were delivered.
+fn deliver_pending(root: &Path, session: Option<&str>, out: &mut dyn Write) -> usize {
+    let Ok(projects) = project::list(root) else {
+        return 0;
+    };
+    let (blocks, files) = collect(root, &projects);
+    if blocks.is_empty() {
+        return 0;
+    }
+    let text = format!("{HOOK_OPENING}\n{}\n", blocks.join("\n\n"));
+    if let Err(e) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        eprintln!("jdw: the feedback could not be printed ({e}); it stays pending");
+        return 0;
+    }
+    let mut delivered = 0;
+    for f in &files {
+        match deliver(&f.dir, &f.path, &f.saved, "hook", session) {
+            Ok(()) => delivered += 1,
+            Err(e) => eprintln!("jdw: {e}"),
+        }
+    }
+    delivered
+}
+
+/// The UserPromptSubmit hook: prints pending feedback, then marks it delivered.
 /// Never fails the user's prompt: errors go to stderr and the exit code stays 0.
 pub fn hook_prompt_submit(stdin: &str) {
-    let cwd = serde_json::from_str::<serde_json::Value>(stdin)
-        .ok()
-        .and_then(|v| v["cwd"].as_str().map(PathBuf::from))
+    let input = serde_json::from_str::<Value>(stdin).unwrap_or(Value::Null);
+    let cwd = input["cwd"]
+        .as_str()
+        .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok());
     let root = match std::env::var_os("JDW_PROJECTS") {
         Some(d) => PathBuf::from(d),
@@ -398,20 +711,11 @@ pub fn hook_prompt_submit(stdin: &str) {
             None => return,
         },
     };
-    let Ok(projects) = project::list(&root) else {
-        return;
-    };
-    let (blocks, files) = collect(&root, &projects);
-    for (path, saved) in &files {
-        if let Err(e) = mark_delivered(path, saved) {
-            eprintln!("jdw: {e}");
+    match real_stdout() {
+        Ok(mut out) => {
+            deliver_pending(&root, session_id(&input).as_deref(), &mut out);
         }
-    }
-    if !blocks.is_empty() {
-        println!(
-            "[jewelry-design] The user sent feedback from the design gallery. Act on it (approvals are final; comments, selections and notes are refined into new concepts; a photo request alone starts no new round):\n{}",
-            blocks.join("\n\n")
-        );
+        Err(e) => eprintln!("jdw: no output to print feedback to ({e}); it stays pending"),
     }
 }
 
@@ -441,7 +745,7 @@ mod tests {
         assert_eq!(project::decisions(&dir)["R1-02"], "approved");
         let p = pending(&dir);
         assert_eq!(p.len(), 1);
-        let text = summarize("f", &p[0].1);
+        let text = summarize(&dir, "f", &p[0].1, None);
         assert!(text.contains("thinner bail") && text.contains("Approved (final): R1-02"));
         mark_delivered(&p[0].0, &p[0].1).unwrap();
         assert!(pending(&dir).is_empty());
@@ -481,10 +785,10 @@ mod tests {
         assert!(project::decisions(&dir).is_empty());
         let p = pending(&dir);
         assert!(!p[0].1.items[0].selected && p[0].1.items[0].decision.is_none());
-        let text = summarize("f", &p[0].1);
+        let text = summarize(&dir, "f", &p[0].1, None);
         assert!(text.contains("Product photos asked for: R1-02 in studio, suede"));
         assert!(text.contains("jdw showcase f --concept R1-02 --scene studio --scene suede"));
-        assert!(!text.contains("Selected") && !text.contains("Approved"));
+        assert!(!text.contains("Shortlisted") && !text.contains("Approved"));
     }
 
     #[test]
@@ -555,7 +859,7 @@ mod tests {
             "items":[{"id":"R1-01","selected":true,"decision":null,"comment":"thinner"}],"note":""}"#;
         fsx::write_atomic(&folder(&dir, 1).join("0001.json"), old).unwrap();
         let p = pending(&dir);
-        assert!(summarize("f", &p[0].1).contains("thinner"));
+        assert!(summarize(&dir, "f", &p[0].1, None).contains("thinner"));
         // Feedback without photos is written in the old shape.
         mark_delivered(&p[0].0, &p[0].1).unwrap();
         assert!(!fsx::read_string(&p[0].0).unwrap().contains("showcase"));
@@ -577,7 +881,7 @@ mod tests {
         let (blocks, files) = collect(&root, &projects);
         assert_eq!(files.len(), 1);
         assert!(blocks[0].len() <= HOOK_LIMIT && blocks[0].contains("0001.json"));
-        mark_delivered(&files[0].0, &files[0].1).unwrap();
+        mark_delivered(&files[0].path, &files[0].saved).unwrap();
         assert!(collect(&root, &projects).0[0].contains("second"));
     }
 
@@ -609,5 +913,229 @@ mod tests {
         )
         .is_err());
         assert_eq!(pending(&dir).len(), 1);
+    }
+
+    #[test]
+    fn a_refused_submission_records_nothing() {
+        let dir = setup("feedback-atomic");
+        let events = fsx::read_string(&dir.join("events.jsonl")).unwrap();
+        let refused = |body: &str, why: &str| {
+            let e = submit(&dir, body.as_bytes()).unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+            assert!(project::decisions(&dir).is_empty(), "{body}");
+            assert!(pending(&dir).is_empty(), "{body}");
+            assert!(!folder(&dir, 1).join("0001.json").exists(), "{body}");
+            assert_eq!(fsx::read_string(&dir.join("events.jsonl")).unwrap(), events);
+        };
+        // The defect: the approval was recorded, then the rejection failed the request.
+        refused(
+            r#"{"round":1,"items":[{"id":"R1-01","decision":"approve"},{"id":"R1-01","decision":"reject"}]}"#,
+            "R1-01 is named twice",
+        );
+        refused(
+            r#"{"round":1,"items":[{"id":"R1-02","decision":"approve"},{"id":"R1-01","decision":"maybe"}]}"#,
+            "unknown decision",
+        );
+        refused(r#"{"round":1}"#, "nothing to send");
+        refused(
+            r#"{"round":1,"items":[],"note":"  \n "}"#,
+            "nothing to send",
+        );
+        refused(
+            r#"{"round":1,"items":[{"id":"R1-01","comment":" "}]}"#,
+            "nothing to send",
+        );
+        // A decision on a concept whose file is gone is refused before the others are recorded.
+        std::fs::remove_file(ids::concept_path(&dir, "R1-02").unwrap()).unwrap();
+        refused(
+            r#"{"round":1,"items":[{"id":"R1-01","decision":"approve"},{"id":"R1-02","decision":"reject"}]}"#,
+            "no concept R1-02",
+        );
+    }
+
+    /// An output that is closed.
+    struct Closed;
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn printed_before_marked_delivered() {
+        let dir = setup("feedback-order");
+        let root = dir.parent().unwrap().to_path_buf();
+        submit(
+            &dir,
+            br#"{"round":1,"items":[{"id":"R1-01","selected":true}]}"#,
+        )
+        .unwrap();
+        // The output is closed: nothing is delivered, nothing is lost.
+        assert_eq!(deliver_pending(&root, Some("abc"), &mut Closed), 0);
+        assert_eq!(pending(&dir).len(), 1);
+        let events = fsx::read_string(&dir.join("events.jsonl")).unwrap();
+        assert!(!events.contains("feedback-delivered"));
+
+        let mut out = Vec::new();
+        assert_eq!(deliver_pending(&root, Some("abc"), &mut out), 1);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("[jewelry-design] The user sent feedback from the design gallery. Use the jewelry-design skill (read references/refinement.md) to act on it. Approvals are final. A selection is a shortlist, not an instruction: confirm it and ask what to do with it unless a comment or note says.\nProject f, round 1"), "{text}");
+        assert!(text.contains("- Shortlisted: R1-01"));
+        assert!(pending(&dir).is_empty());
+        let (events, _) = project::events(&dir);
+        let ev = events.last().unwrap();
+        assert_eq!(ev["kind"], "feedback-delivered");
+        assert_eq!((&ev["round"], &ev["seq"]), (&json!(1), &json!(1)));
+        assert_eq!(
+            (&ev["by"], &ev["session_id"]),
+            (&json!("hook"), &json!("abc"))
+        );
+        // Once.
+        let mut again = Vec::new();
+        assert_eq!(deliver_pending(&root, None, &mut again), 0);
+        assert!(again.is_empty());
+
+        // A resumed session reads it again, and nothing changes.
+        let before = fsx::read_string(&dir.join("events.jsonl")).unwrap();
+        let last = last(&dir, "f").unwrap();
+        assert_eq!(last["delivered"], true);
+        assert_eq!(last["delivery"]["by"], "hook");
+        assert!(last["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Shortlisted: R1-01"));
+        assert_eq!(fsx::read_string(&dir.join("events.jsonl")).unwrap(), before);
+        assert_eq!(session_id(&json!({ "session_id": "a b\n" })), None);
+        assert_eq!(session_id(&json!({})), None);
+    }
+
+    #[test]
+    fn last_is_none_without_feedback_and_newest_otherwise() {
+        let dir = setup("feedback-last");
+        assert!(last(&dir, "f").is_none());
+        submit(&dir, br#"{"round":1,"note":"one"}"#).unwrap();
+        submit(&dir, br#"{"round":1,"note":"two"}"#).unwrap();
+        // A newer round without feedback does not hide it.
+        project::new_round(&dir, "", Some(1)).unwrap();
+        let l = last(&dir, "f").unwrap();
+        assert_eq!(l["feedback"]["seq"], 2);
+        assert_eq!(l["delivered"], false);
+        assert!(l["delivery"].is_null());
+    }
+
+    #[test]
+    fn the_summary_shows_only_the_rounds_concepts() {
+        let dir = setup("feedback-ids");
+        submit(
+            &dir,
+            br#"{"round":1,"items":[{"id":"R1-01","selected":true,"comment":"keep"}]}"#,
+        )
+        .unwrap();
+        // The file is edited by hand afterwards.
+        let (path, mut s) = pending(&dir).remove(0);
+        for id in ["R9-01", "$(reboot)", "R1-77", "../x"] {
+            s.items.push(Item {
+                id: id.into(),
+                selected: true,
+                decision: Some("approve".into()),
+                comment: "evil".into(),
+                showcase: vec!["studio".into()],
+            });
+        }
+        fsx::write_json(&path, &s).unwrap();
+        let text = summarize(&dir, "f", &pending(&dir)[0].1, None);
+        assert!(text.contains("- Shortlisted: R1-01\n") && text.contains("- R1-01: \"keep\""));
+        for bad in [
+            "R9-01", "reboot", "R1-77", "..", "evil", "Approved", "showcase",
+        ] {
+            assert!(!text.contains(bad), "{bad} in {text}");
+        }
+    }
+
+    #[test]
+    fn a_second_feedback_adds_to_the_first() {
+        let dir = setup("feedback-adds");
+        submit(&dir, br#"{"round":1,"note":"first"}"#).unwrap();
+        submit(&dir, br#"{"round":1,"note":"second"}"#).unwrap();
+        let list = pending_summaries(&dir, "f");
+        assert!(!list[0].2.contains("adds to"));
+        let sent = &list[0].1.sent;
+        assert!(
+            list[1].2.contains(&format!(
+                "it adds to the feedback above, sent {sent}: both apply"
+            )),
+            "{}",
+            list[1].2
+        );
+        let root = dir.parent().unwrap().to_path_buf();
+        let mut out = Vec::new();
+        assert_eq!(deliver_pending(&root, None, &mut out), 2);
+        assert_eq!(
+            String::from_utf8(out).unwrap().matches("adds to").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_answered_photo_request_is_not_asked_again() {
+        let dir = setup_with_layouts("photos-answered");
+        submit(
+            &dir,
+            br#"{"round":1,"items":[{"id":"R1-02","showcase":["suede","studio"]}]}"#,
+        )
+        .unwrap();
+        let s = pending(&dir).remove(0).1;
+        // An image from before the request does not answer it.
+        write_record(&dir, "done", "2020-01-01T00:00:00Z", 0);
+        assert!(summarize(&dir, "f", &s, None).contains("--scene studio --scene suede"));
+        write_record(&dir, "done", "2999-01-01T00:00:00Z", 0);
+        let text = summarize(&dir, "f", &s, None);
+        assert!(
+            text.contains("jdw showcase f --concept R1-02 --scene suede\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("already made (nothing to do): R1-02 in studio"),
+            "{text}"
+        );
+        assert!(!text.contains("--scene studio"));
+    }
+
+    #[test]
+    fn decide_reports_the_previous_decision_and_guards_gallery_rejections() {
+        let dir = setup("feedback-decide");
+        submit(
+            &dir,
+            br#"{"round":1,"items":[{"id":"R1-01","decision":"reject","comment":"too heavy"}]}"#,
+        )
+        .unwrap();
+        let e = decide_by_command(&dir, "R1-01", true, "", false).unwrap_err();
+        assert!(e.message.contains("rejected by the user in the gallery"));
+        assert!(e.hint.unwrap().contains("--overturn"));
+        assert_eq!(project::decisions(&dir)["R1-01"], "rejected");
+        let v =
+            decide_by_command(&dir, "R1-01", true, "the user changed their mind", true).unwrap();
+        assert_eq!(v["decision"], "approved");
+        assert_eq!(v["previous"]["decision"], "rejected");
+        assert_eq!(v["previous"]["by"], "gallery");
+        assert_eq!(v["previous"]["note"], "too heavy");
+        // An approval is final, with or without --overturn.
+        assert!(decide_by_command(&dir, "R1-01", false, "", true).is_err());
+        assert_eq!(
+            decide_by_command(&dir, "R1-01", true, "", false).unwrap()["unchanged"],
+            true
+        );
+        // A rejection made by command needs no --overturn; a first decision has no previous one.
+        let v = decide_by_command(&dir, "R1-02", false, "", false).unwrap();
+        assert!(v["previous"].is_null());
+        let v = decide_by_command(&dir, "R1-02", true, "", false).unwrap();
+        assert_eq!(v["previous"]["by"], "command");
+        assert!(decide_by_command(&dir, "R1-09", true, "", false).is_err());
+        let rec = decision_records(&dir);
+        assert_eq!(rec["R1-01"].by, "command");
+        assert_eq!(rec["R1-01"].note, "the user changed their mind");
     }
 }

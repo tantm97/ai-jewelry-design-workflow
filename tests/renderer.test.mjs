@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import * as THREE from 'three';
 import { buildModel, catalog, captionNote, stoneDisclosure } from '../renderer/build.js';
-import { minDistance } from '../renderer/check.js';
+import { checkConstruction, minDistance, TOUCH } from '../renderer/check.js';
 import { smoothOutline } from '../renderer/geometry.js';
-import { frameOf, pictureSize } from '../renderer/layouts.js';
+import { fitDistance, frameOf, framesWhole, pictureSize, viewFor } from '../renderer/layouts.js';
+import { createMaterials, luminance, meleeSpec, tracedJade, tracedMaterial, GEMS, JADES, METALS } from '../renderer/materials.js';
+import { barBlend, vertexRimColours } from '../renderer/parts.js';
 import { addLightTent, buildScene, cameraPose } from '../renderer/scenes.js';
 import { healSpecks } from '../renderer/specks.js';
 import { WRIST_EXPONENT, cordStrand } from '../renderer/threads.js';
@@ -80,7 +82,7 @@ function setting(built) {
 
 test('an ornament at 12 o\'clock is centred on the stone axis', () => {
   for (const type of ['cloud', 'scroll', 'leaf']) {
-    const built = buildModel({ layout: 'pendant', parts: [{ id: 's', type: 'donut', outer: 18, inner: 8 }, { type, around: 's', angle: 0, size: 6 }] });
+    const built = buildModel({ layout: 'pendant', parts: [{ id: 's', type: 'donut', outer: 18, inner: 8 }, { type, around: 's', angle: 0, ...(type === 'leaf' ? { length: 6 } : { size: 6 }) }] });
     assert.deepEqual(built.errors, []);
     const orn = setting(built).children[1];
     const box = new THREE.Box3().setFromObject(orn);
@@ -90,7 +92,7 @@ test('an ornament at 12 o\'clock is centred on the stone axis', () => {
 
 test('floating granules are reported with their gap', () => {
   // Spec scenario: granules 1.2 mm outside the outline, 0.9 mm across, leave a 0.75 mm gap.
-  const built = buildModel({ layout: 'brooch', parts: [
+  const built = buildModel({ layout: 'ring', parts: [
     { id: 's', type: 'cabochon', length: 14, width: 10 },
     { type: 'granules', around: 's', offset: 1.2, size: 0.9 },
   ] });
@@ -98,7 +100,7 @@ test('floating granules are reported with their gap', () => {
   const p = built.construction.find((e) => e.startsWith('part 2 (granules'));
   assert.ok(p, built.construction.join('; '));
   const mm = Number(p.match(/([0-9.]+) mm/)[1]);
-  assert.ok(mm > 0.6 && mm < 0.9, `gap ${mm}`);
+  assert.ok(Math.abs(mm - 0.75) < 0.011, `gap ${mm}, exactly 1.2 - 0.9 / 2`);
 });
 
 test('the bail hangs from a cloud at 12 o\'clock and the piece is joined', () => {
@@ -528,4 +530,396 @@ test('the suede surface lies under the whole piece', () => {
     const gap = bottom - group.children[0].position.y;
     assert.ok(gap > 0 && gap < 0.1, `${f}: ${gap} mm above the suede`);
   }
+});
+
+// ---------- tighten-spec-validation ----------
+
+const cab = { id: 's', type: 'cabochon', length: 14, width: 10, height: 5 };
+
+test('a misspelt or unknown parameter is a spec error that names the part and the nearest parameter', () => {
+  const cases = [
+    [{ layout: 'pendant', parts: [{ ...cab, heigth: 9 }] }, 'part 1 (cabochon "s"): unknown parameter heigth; did you mean height?'],
+    [{ layout: 'pendant', parts: [cab, { type: 'bezel', hieght: 3 }] }, 'part 2 (bezel): unknown parameter hieght; did you mean height?'],
+    [{ layout: 'pendant', parts: [cab, { type: 'bezel', lip: 0.4 }] }, 'part 2 (bezel): unknown parameter lip (bezel reads: around, material, thickness, height)'],
+    [{ layout: 'pendant', parts: [cab, { type: 'bezel', position: [0, 1, 0] }] }, 'part 2 (bezel): unknown parameter position'],
+    [{ layout: 'pendant', parts: [cab, { type: 'petals', position: [0, 1, 0] }] }, 'part 2 (petals): unknown parameter position'],
+    [{ layout: 'charm', parts: [cab, { type: 'jump-ring', position: [0, 1, 0] }] }, 'part 2 (jump-ring): unknown parameter position'],
+    [{ layout: 'pendant', parts: [cab, { type: 'cord', material: 'cord-red' }] }, 'part 2 (cord): unknown parameter material'],
+    [{ layout: 'bracelet', parts: [{ id: 'd', type: 'donut', outer: 14, inner: 4, thickness: 3.5 }, { type: 'bracelet-thread', bead: { size: 3, colour: 'red' } }] }, 'part 2 (bracelet-thread) bead: unknown parameter colour'],
+  ];
+  for (const [model, message] of cases) {
+    const { errors } = buildModel(model, { check: false });
+    assert.ok(errors.some((e) => e.startsWith(message)), `${message} <- ${errors.join(' | ')}`);
+    assert.equal(errors.length, 1, errors.join(' | '));
+  }
+});
+
+test('a parameter the placement does not use is reported, not ignored', () => {
+  const { errors } = buildModel({ layout: 'pendant', parts: [cab, { type: 'leaf', around: 's', position: [0, 20, 0] }] }, { check: false });
+  assert.deepEqual(errors, ['part 2 (leaf): position is not used in this placement (it has no effect; remove it)']);
+  // Without a stone to go around, position places the leaf and angle is the one not used.
+  const free = buildModel({ layout: 'brooch', parts: [{ type: 'leaf', position: [0, 2, 0], angle: 30 }] }, { check: false });
+  assert.deepEqual(free.errors, ['part 1 (leaf): angle is not used in this placement (it has no effect; remove it)']);
+});
+
+test('unknown model keys and values outside a list are spec errors', () => {
+  const errs = (model) => buildModel(model, { check: false }).errors;
+  assert.deepEqual(errs({ layout: 'pendant', metals: 'platinum', parts: [cab] }), ['model: unknown key metals; did you mean metal?']);
+  assert.ok(errs({ layout: 'ring', orientation: 'sideways', parts: [cab] })[0].startsWith('model: orientation must be one of north-south, east-west'));
+  assert.ok(errs({ layout: 'pendant', orientation: 'east-west', parts: [cab] })[0].startsWith('model: orientation has no effect with layout pendant'));
+  assert.deepEqual(errs({ layout: 'ring', orientation: 'east-west', parts: [cab] }), []);
+  assert.ok(errs({ layout: 'bracelet', parts: [cab, { type: 'bracelet-chain', style: 'snake' }] })[0].includes('style must be one of cable, rope, box'));
+  assert.deepEqual(errs({ layout: 'bracelet', parts: [cab, { type: 'bracelet-chain', style: 'rope' }] }), []);
+});
+
+test('the catalogue lists exactly the parameters each part reads', () => {
+  const donut = { id: 'd', type: 'donut', outer: 14, inner: 4, thickness: 3.5 };
+  const findingLayout = {
+    bail: 'pendant', 'jump-ring': 'charm', chain: 'necklace', cord: 'pendant', 'ring-shank': 'ring', 'bangle-band': 'bangle',
+    'bracelet-chain': 'bracelet', 'earring-hook': 'earring', 'stud-post': 'earring', 'brooch-pin': 'brooch', 'hair-stick': 'hair-pin',
+    'chain-through': 'pendant', 'cord-loop': 'pendant',
+  };
+  for (const [type, entry] of Object.entries(catalog.parts)) {
+    const models = [];
+    if (entry.group === 'finding') {
+      if (['bracelet-thread', 'braided-band', 'chain-band'].includes(type)) {
+        models.push({ layout: 'bracelet', parts: [donut, { type: 'bracelet-thread', bead: { size: 3 } }, ...(type === 'bracelet-thread' ? [] : [{ type }])] });
+      } else models.push({ layout: findingLayout[type], parts: [type.includes('-through') || type === 'cord-loop' ? donut : cab, { type }] });
+    } else {
+      // Around the first stone, and free-standing (ornaments then take position).
+      models.push({ layout: 'brooch', parts: [cab, { type }] }, { layout: 'brooch', parts: [{ type, position: [0, 0, 0] }] });
+    }
+    const read = new Set();
+    for (const model of models) {
+      const built = buildModel(model, { check: false });
+      assert.ok(!built.errors.some((e) => e.includes('unknown parameter')), `${type}: ${built.errors}`);
+      for (const k of built.reads.get(type) ?? []) read.add(k);
+    }
+    assert.deepEqual([...read].sort(), [...entry.params].sort(), `${type}: parameters read by the code (left) against parts.json (right)`);
+    // The summary a designer reads names every parameter too (material and around are common to all).
+    for (const k of entry.params) {
+      if (k !== 'material' && k !== 'around') assert.ok(new RegExp(`\\b${k}\\b`).test(entry.summary), `${type}: summary does not mention ${k}`);
+    }
+  }
+});
+
+test('the spec format reference documents every parameter of every part', () => {
+  const doc = readFileSync(new URL('../skills/jewelry-design/references/spec-format.md', import.meta.url), 'utf8');
+  for (const [type, entry] of Object.entries(catalog.parts)) {
+    const row = doc.split('\n').find((l) => l.startsWith(`| \`${type}\` |`));
+    assert.ok(row, `${type} has no row in spec-format.md`);
+    for (const k of entry.params) {
+      if (k === 'material' || k === 'around' || k === 'position' || k === 'rotation') continue; // described once above the tables
+      assert.ok(row.includes(`\`${k}\``), `${type}: spec-format.md does not document ${k}`);
+    }
+    // And nothing the part does not read: every `name` in the row is a parameter, a value or a type.
+    const named = [...row.matchAll(/`([a-z_]+)`/g)].map((m) => m[1]).filter((n) => n !== type);
+    for (const n of named) {
+      assert.ok(entry.params.includes(n) || ['size', 'material'].includes(n) && type === 'bracelet-thread', `${type}: spec-format.md names ${n}, which the part does not read`);
+    }
+  }
+});
+
+const problemsOf = (model) => {
+  const built = buildModel(model);
+  assert.deepEqual(built.errors, []);
+  return built.construction;
+};
+
+test('only the main stone starts as joined: a second stone far away is reported', () => {
+  const c = problemsOf({ layout: 'pendant', parts: [cab, { type: 'bezel', around: 's' }, { id: 'b', type: 'cabochon', length: 8, width: 8, position: [40, 0, 0] }] });
+  assert.equal(c.length, 1, c.join(' | '));
+  assert.match(c[0], /^part 3 \(cabochon "b"\): does not touch the piece \((\d+\.\d\d) mm from the piece\)$/);
+  const mm = Number(c[0].match(/([0-9.]+) mm/)[1]);
+  assert.ok(mm > 29.9 && mm < 30.2, `40 mm between centres, ${mm} mm between the bezel and the second stone`);
+  // Held by a shared back plate, the second stone is part of the piece.
+  assert.deepEqual(problemsOf({ layout: 'pendant', parts: [cab, { id: 'b', type: 'cabochon', length: 8, width: 8, position: [8.5, 0, 0] }, { type: 'bezel', around: 's' }, { type: 'bezel', around: 'b' }] }), []);
+});
+
+test('a model without a stone is checked from its first part', () => {
+  const c = problemsOf({ layout: 'bangle', parts: [{ type: 'bangle-band' }, { type: 'leaf', position: [0, 50, 0] }] });
+  assert.equal(c.length, 1, c.join(' | '));
+  assert.match(c[0], /^part 2 \(leaf\): does not touch the piece \(\d+\.\d\d mm from the piece\)$/);
+  assert.deepEqual(problemsOf({ layout: 'bangle', parts: [{ type: 'bangle-band' }] }), []);
+});
+
+test('each body of a part must be joined: one touching granule does not join the ring', () => {
+  const c = problemsOf({ layout: 'earring', parts: [cab, { type: 'granules', around: 's', offset: 6, size: 0.9, count: 24 }, { type: 'leaf', around: 's', angle: 90, length: 9, tilt: 0, z: 0 }, { type: 'stud-post' }] });
+  assert.equal(c.length, 1, c.join(' | '));
+  const m = c[0].match(/^part 2 \(granules\): (\d+) of its 24 bodies do not touch the piece \(([0-9.]+) mm/);
+  assert.ok(m, c[0]);
+  assert.ok(Number(m[1]) >= 21 && Number(m[1]) <= 23, `${m[1]} granules float`);
+  // Every granule on the stone's edge: joined.
+  assert.deepEqual(problemsOf({ layout: 'pendant', parts: [cab, { type: 'granules', around: 's' }] }), []);
+});
+
+test('an ornament or finding sunk into a stone is reported; settings and threads are not', () => {
+  const inside = problemsOf({ layout: 'pendant', parts: [cab, { type: 'granules', around: 's', offset: -3 }] });
+  assert.ok(inside.some((e) => /^part 2 \(granules\): sunk into the stone \(\d+ of its \d+ bodies are up to \d\.\d\d mm deep, \d+ % inside\)/.test(e)), inside.join(' | '));
+  const through = problemsOf({ layout: 'pendant', parts: [cab, { type: 'leaf', around: 's', angle: 90, length: 20, offset: -15, z: 2 }] });
+  assert.ok(through.some((e) => e.startsWith('part 2 (leaf): sunk into the stone')), through.join(' | '));
+  const depth = Number(through.find((e) => e.includes('sunk')).match(/up to ([0-9.]+) mm deep/)[1]);
+  assert.ok(depth > 1 && depth < 2.6, `leaf ${depth} mm deep in a stone 5 mm high`);
+  for (const setting of ['bezel', 'prongs', 'halo', 'back-plate', 'wire-wrap', 'frame']) {
+    assert.deepEqual(problemsOf({ layout: 'pendant', parts: [cab, { type: setting, around: 's' }, ...(setting === 'frame' ? [] : [])] }).filter((e) => e.includes('sunk')), [], setting);
+  }
+  const donut = { id: 'd', type: 'donut', outer: 25, inner: 7, thickness: 5 };
+  assert.deepEqual(problemsOf({ layout: 'necklace', parts: [donut, { type: 'cord-loop' }] }), []);
+  assert.deepEqual(problemsOf({ layout: 'necklace', parts: [donut, { type: 'chain-through' }] }), []);
+});
+
+test('the tolerance is 0.1 mm between surfaces, whatever the size of the parts', () => {
+  const slab = (z, id) => ({ id, type: 'plaque', length: 40, width: 26, thickness: 5, corner: 0, position: [0, 0, z] });
+  assert.equal(TOUCH, 0.1);
+  const apart = problemsOf({ layout: 'pendant', parts: [slab(0, 'a'), slab(5.3, 'b')] });
+  assert.deepEqual(apart, ['part 2 (plaque "b"): does not touch the piece (0.30 mm from the piece)']);
+  assert.deepEqual(problemsOf({ layout: 'pendant', parts: [slab(0, 'a'), slab(5.08, 'b')] }), []);
+  // Exact, not sampled: two thin crossed bars whose nearest points are inside their faces.
+  const bar = (rz, z) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(30, 1, 1));
+    m.rotation.z = rz; m.position.z = z;
+    return m;
+  };
+  assert.ok(Math.abs(minDistance(bar(0, 0), bar(Math.PI / 2, 1.25)) - 0.25) < 1e-9);
+  assert.equal(minDistance(bar(0, 0), bar(Math.PI / 2, 0.5)), 0, 'crossing bars are 0 apart');
+  assert.deepEqual(checkConstruction([{ label: 'a', object: bar(0, 0) }, { label: 'b', object: bar(Math.PI / 2, 1.25) }]), ['b: does not touch the piece (0.25 mm from the piece)']);
+});
+
+test('a layout adds its default finding only when the spec has none of that kind', () => {
+  const types = (model) => {
+    const built = buildModel(model);
+    assert.deepEqual(built.errors, []);
+    assert.deepEqual(built.construction, []);
+    const seen = [];
+    built.root.traverse((o) => { if (o.userData.partType && catalog.parts[o.userData.partType]?.group === 'finding') seen.push(o.userData.partType); });
+    return seen.sort();
+  };
+  const set = [cab, { type: 'bezel', around: 's' }];
+  assert.deepEqual(types({ layout: 'earring', parts: set }), ['earring-hook']);
+  assert.deepEqual(types({ layout: 'earring', parts: [...set, { type: 'stud-post' }] }), ['stud-post'], 'a stud has no hook and joins the piece');
+  assert.deepEqual(types({ layout: 'charm', parts: set }), ['jump-ring']);
+  assert.deepEqual(types({ layout: 'charm', parts: [...set, { type: 'bail' }] }), ['bail']);
+  assert.deepEqual(types({ layout: 'necklace', parts: set }), ['bail', 'chain']);
+  assert.deepEqual(types({ layout: 'necklace', parts: [...set, { type: 'cord' }] }), ['bail', 'cord']);
+  assert.deepEqual(types({ layout: 'pendant', parts: [...set, { type: 'jump-ring' }, { type: 'chain' }] }), ['chain', 'jump-ring']);
+});
+
+test('two findings of one kind, or the same finding twice, are spec errors', () => {
+  const set = [cab, { type: 'bezel', around: 's' }];
+  const errs = (layout, ...extra) => buildModel({ layout, parts: [...set, ...extra] }, { check: false }).errors;
+  assert.deepEqual(errs('earring', { type: 'stud-post' }, { type: 'earring-hook' }), ['part 4 (earring-hook): a piece takes an earring-hook or a stud-post, not both (part 3 is a stud-post)']);
+  assert.deepEqual(errs('charm', { type: 'jump-ring' }, { type: 'bail' }), ['part 4 (bail): a piece takes a bail or a jump-ring, not both (part 3 is a jump-ring)']);
+  assert.deepEqual(errs('pendant', { type: 'cord' }, { type: 'chain' }), ['part 4 (chain): a piece takes a chain or a cord, not both (part 3 is a cord)']);
+  assert.deepEqual(errs('pendant', { type: 'chain' }, { type: 'chain', link: 3 }), ['part 4 (chain): chain is given twice (part 3 and part 4); a piece takes one']);
+  assert.deepEqual(errs('ring', { type: 'ring-shank' }, { type: 'ring-shank', split: true }), ['part 4 (ring-shank): ring-shank is given twice (part 3 and part 4); a piece takes one']);
+});
+
+test('a stud post reaches the back of the stone inside its bezel', () => {
+  const built = buildModel({ layout: 'earring', parts: [{ ...cab, shape: 'round', length: 8, width: 8, height: 3.5 }, { type: 'bezel', around: 's' }, { type: 'stud-post', length: 9 }] });
+  assert.deepEqual(built.errors, []);
+  assert.deepEqual(built.construction, []);
+  let post;
+  built.root.traverse((o) => { if (o.userData.partType === 'stud-post') post = o; });
+  const box = new THREE.Box3().setFromObject(post);
+  const stone = new THREE.Box3().setFromObject(built.stones.get('s').object);
+  assert.ok(box.max.z > stone.min.z && box.max.z - stone.min.z < 0.3, 'the post is let 0.15 mm into the stone\'s back');
+  assert.ok(Math.abs(box.max.z - box.min.z - 9) < 0.01, 'and keeps its length');
+});
+
+test('default settings and ornaments join the stone they go around', () => {
+  // Combinations that need a setting to stand on (documented in spec-format.md) are left out.
+  const needSetting = { bead: ['wire-wrap', 'petals'], faceted: ['wire-wrap', 'petals', 'cloud'] };
+  for (const stone of ['cabochon', 'plaque', 'donut', 'bead', 'faceted']) {
+    for (const [type, entry] of Object.entries(catalog.parts)) {
+      if (!['setting', 'ornament'].includes(entry.group) || needSetting[stone]?.includes(type)) continue;
+      const built = buildModel({ layout: 'pendant', parts: [{ id: 's', type: stone }, { type }] });
+      assert.deepEqual(built.errors, [], `${type} on ${stone}`);
+      assert.deepEqual(built.construction, [], `${type} on ${stone}`);
+    }
+  }
+});
+
+/** Share of the picture's width and height that the points span, seen by a camera at `position`. */
+function spanInPicture(points, position, target, up, fov, aspect = 1) {
+  const camera = new THREE.PerspectiveCamera(fov, aspect, 0.1, 5000);
+  camera.up.copy(up);
+  camera.position.copy(position);
+  camera.lookAt(target);
+  camera.updateMatrixWorld(true);
+  camera.updateProjectionMatrix();
+  const box = new THREE.Box2();
+  for (const p of points) { const q = p.clone().project(camera); box.expandByPoint(new THREE.Vector2(q.x, q.y)); }
+  return { width: (box.max.x - box.min.x) / 2, height: (box.max.y - box.min.y) / 2, box };
+}
+
+test('front and top differ for rings, bangles and bracelets; hanging pieces keep their views', () => {
+  for (const layout of ['ring', 'bangle', 'bracelet']) {
+    const front = viewFor(layout, 'front'), top = viewFor(layout, 'top');
+    assert.ok(front.dir.angleTo(top.dir) > 0.8, `${layout}: front and top are ${front.dir.angleTo(top.dir)} rad apart`);
+    assert.ok(top.dir.y > 0.95, 'top looks straight down on the stone');
+    // The loop of a band lies in the YZ plane: seen with no X in the direction it is an edge-on bar.
+    assert.ok(Math.abs(front.dir.x) > 0.3, 'front is turned along the band, so the loop reads as an open ring');
+    const dirs = ['front', 'three-quarter', 'side', 'back', 'top'].map((v) => viewFor(layout, v).dir);
+    for (let i = 0; i < dirs.length; i++) for (let j = i + 1; j < dirs.length; j++) assert.ok(dirs[i].angleTo(dirs[j]) > 0.3, `${layout}: views ${i} and ${j} coincide`);
+  }
+  assert.deepEqual(viewFor('pendant', 'front').dir.toArray(), [0, 0, 1]);
+});
+
+test('the three-quarter and side drafts of a bracelet or bangle show the whole loop', () => {
+  assert.ok(framesWhole('bracelet', 'three-quarter') && framesWhole('bracelet', 'side') && framesWhole('bangle', 'side'));
+  assert.ok(!framesWhole('bracelet', 'top') && !framesWhole('bracelet', 'front') && !framesWhole('ring', 'side') && !framesWhole('necklace', 'three-quarter'));
+  const built = bracelet();
+  const all = vertices(built.root);
+  const close = frameOf(built.root), whole = frameOf(built.root, { whole: true });
+  assert.ok(all.every((v) => whole.containsPoint(v)), 'the whole frame holds the band');
+  assert.ok(!all.every((v) => close.containsPoint(v)), 'the close frame leaves the band out');
+  for (const view of ['three-quarter', 'side']) {
+    const v = viewFor('bracelet', view);
+    const sphere = whole.getBoundingSphere(new THREE.Sphere());
+    const position = sphere.center.clone().addScaledVector(v.dir, fitDistance(sphere.radius, 26, 1) * 1.12);
+    const span = spanInPicture(all, position, sphere.center, v.up, 26);
+    assert.ok(span.box.min.x > -1 && span.box.max.x < 1 && span.box.min.y > -1 && span.box.max.y < 1, `${view}: the band leaves the picture`);
+    assert.ok(Math.max(span.width, span.height) > 0.5, `${view}: the loop fills ${Math.max(span.width, span.height)} of the picture`);
+  }
+});
+
+test('the camera distance fits the narrower side of the picture', () => {
+  const square = fitDistance(10, 26, 1), tall = fitDistance(10, 26, 0.5), wide = fitDistance(10, 26, 2);
+  assert.ok(Math.abs(square - 10 / Math.sin((13 * Math.PI) / 180)) < 1e-9);
+  assert.equal(wide, square, 'a wide picture is limited by its height');
+  assert.ok(tall > square * 1.9, 'a picture half as wide needs about twice the distance');
+  // A sphere at that distance stays inside a tall picture.
+  const pts = [new THREE.Vector3(-10, 0, 0), new THREE.Vector3(10, 0, 0), new THREE.Vector3(0, 10, 0), new THREE.Vector3(0, -10, 0)];
+  const span = spanInPicture(pts, new THREE.Vector3(0, 0, tall), new THREE.Vector3(), new THREE.Vector3(0, 1, 0), 26, 0.5);
+  assert.ok(span.box.min.x >= -1 && span.box.max.x <= 1, 'not clipped left or right');
+});
+
+test('white metals are bright and distinct, rose gold is a pale pink', () => {
+  const rgb = (name) => { const c = new THREE.Color(METALS[name].color); return [c.r, c.g, c.b]; };
+  const lum = (name) => luminance(METALS[name].color);
+  // Bright: every white metal reflects at least three quarters of the light.
+  for (const name of ['silver-925', 'platinum', 'gold-18k-white']) assert.ok(lum(name) > 0.75, `${name} luminance ${lum(name)}`);
+  assert.ok(lum('silver-925') > lum('platinum') && lum('silver-925') > lum('gold-18k-white'), 'silver is the lightest');
+  // Distinct by cast: platinum cool (blue above red), white gold warm (red above blue), silver neutral.
+  const cast = (name) => rgb(name)[0] - rgb(name)[2];
+  assert.ok(cast('platinum') < -0.03, `platinum cast ${cast('platinum')}`);
+  assert.ok(cast('gold-18k-white') > 0.08, `white gold cast ${cast('gold-18k-white')}`);
+  assert.ok(Math.abs(cast('silver-925')) < 0.02);
+  assert.ok(cast('gold-18k-white') < cast('gold-18k-yellow') / 3, 'white gold is far less yellow than yellow gold');
+  // Rose gold: pink (red > green > blue), pale (lighter than 0.6, far lighter than copper at about 0.25).
+  const [r, g, b] = rgb('gold-18k-rose');
+  assert.ok(r > g && g > b && lum('gold-18k-rose') > 0.6 && lum('gold-18k-rose') < 0.75, `rose ${[r, g, b]} luminance ${lum('gold-18k-rose')}`);
+  assert.ok((r - b) / r < 0.5 && r - g > 0.2, 'pale, and pink rather than yellow');
+  // A draft lets white metals mirror a brighter tent than yellow gold (they have no colour of their own).
+  const material = createMaterials({}, () => {});
+  assert.ok(material('platinum').userData.draftEnv > material('gold-18k-yellow').userData.draftEnv);
+  for (const name of Object.keys(METALS)) assert.ok(catalog.metals.includes(name));
+});
+
+test('small diamonds are bright mirror facets in both renderers; larger stones keep the gem material', () => {
+  const errors = [];
+  const material = createMaterials({}, (e) => errors.push(e));
+  for (const name of Object.keys(GEMS)) {
+    const m = material(meleeSpec(name));
+    assert.ok(m.transmission === 0 && m.metalness === 1 && m.roughness <= 0.1, `${name}: melee has no transmission`);
+    assert.ok(luminance(m.color.getHex(THREE.SRGBColorSpace)) >= luminance(GEMS[name].color), `${name}: at least as light as the gem`);
+    const traced = tracedMaterial(m);
+    assert.ok(traced.transmission === 0 && traced.metalness === 1 && traced.color.equals(m.color), 'the path tracer draws the same material');
+  }
+  assert.ok(luminance(material(meleeSpec(undefined)).color.getHex(THREE.SRGBColorSpace)) > 0.95, 'a diamond is white');
+  assert.ok(material('diamond').transmission > 0.5, 'a faceted centre stone is still transmissive');
+  assert.deepEqual(meleeSpec('jade-icy'), 'jade-icy', 'a small stone of another material keeps that material');
+  // The parts that set small stones use it.
+  for (const type of ['halo', 'accent', 'accent-row']) {
+    const built = buildModel({ layout: 'pendant', parts: [cab, { type, around: 's' }] }, { check: false });
+    let melee = 0;
+    built.root.traverse((o) => { if (o.isMesh && o.material.userData.melee === 'diamond') melee++; });
+    assert.ok(melee > 0, `${type} has bright small stones`);
+  }
+  assert.deepEqual(errors, []);
+});
+
+test('a jade preset has the same colour in a draft and in a path-traced image', () => {
+  const material = createMaterials({}, () => {});
+  for (const [name, j] of Object.entries(JADES)) {
+    const draft = material(name), traced = tracedMaterial(draft);
+    // The draft lets little of the scene through; the traced material none: the preset's colours decide.
+    assert.ok(draft.transmission <= 0.16, `${name}: draft transmission ${draft.transmission}`);
+    assert.equal(traced.transmission, 0, name);
+    assert.equal(traced.clearcoat, 0, 'clearcoat renders black in the path tracer');
+    // The traced body colour is the preset's, lifted by one factor for all channels (hue kept): never
+    // darker, at most twice as light, and a preset that is already light is not changed.
+    const mid = new THREE.Color(j.a).lerp(new THREE.Color(j.b), 0.5);
+    const lifts = ['r', 'g', 'b'].filter((k) => mid[k] > 0.01 && traced.color[k] < 1).map((k) => traced.color[k] / mid[k]);
+    assert.ok(lifts.every((l) => l >= 1 - 1e-6 && l <= 2 + 1e-6 && Math.abs(l - lifts[0]) < 1e-6), `${name}: lifted ${lifts}`);
+    const b = tracedJade(j.b, j);
+    assert.ok(Math.max(b.r, b.g, b.b) <= Math.max(0.9001, Math.max(...new THREE.Color(j.b).toArray())), `${name}: not past a bright body`);
+    assert.ok(luminance(j.b) >= luminance(j.a), `${name}: colour b is the lighter of the two`);
+  }
+  assert.ok(luminance(JADES['jade-icy'].a) > 0.6, 'icy jade is pale');
+  assert.ok(luminance(JADES['jade-imperial-green'].b) < 0.35, 'imperial green is saturated, not pale');
+  // Imperial green is lifted to a bright green in the traced image; icy jade is left as it is.
+  const imperial = tracedJade(JADES['jade-imperial-green'].b, JADES['jade-imperial-green']);
+  assert.ok(imperial.g > 0.75 && imperial.g > 4 * imperial.r, `traced imperial green ${imperial.toArray()}`);
+  assert.ok(tracedJade(JADES['jade-icy'].a, JADES['jade-icy']).equals(new THREE.Color(JADES['jade-icy'].a)));
+});
+
+test('a ring rests on the studio surface and fills the picture', () => {
+  const built = buildModel(JSON.parse(readFileSync(new URL('halo-ring.json', dir))).model);
+  const box = frameOf(built.root);
+  const sphere = box.getBoundingSphere(new THREE.Sphere());
+  const bottom = new THREE.Box3().setFromObject(built.root).min.y;
+  const setup = buildScene('studio', { box, sphere, layout: 'ring', stoneBox: box, bottom, wrist: null });
+  const sweep = setup.group.children[0];
+  setup.group.updateMatrixWorld(true);
+  // The floor is flat under the whole ring and the ring stands on it.
+  for (const [x, z] of [[0, 0], [box.min.x, box.min.z], [box.max.x, box.max.z], [0, box.min.z], [0, box.max.z]]) {
+    const hit = new THREE.Raycaster(new THREE.Vector3(x, 500, z), new THREE.Vector3(0, -1, 0)).intersectObject(sweep)[0];
+    assert.ok(hit, `no floor under (${x}, ${z})`);
+    const gap = bottom - hit.point.y;
+    assert.ok(gap > 0 && gap < 0.1, `the ring is ${gap} mm above the floor at (${x}, ${z})`);
+  }
+  const pose = cameraPose(setup, sphere);
+  const span = spanInPicture(vertices(built.root), pose.position, sphere.center, setup.up, pose.fov);
+  assert.ok(span.width > 0.5 && span.width < 0.98 && span.height < 0.98, `the ring spans ${span.width} of the width and ${span.height} of the height`);
+});
+
+test('the back of a photo donut changes colour smoothly from the hole to the rim', () => {
+  assert.equal(barBlend(2, 10, 2), 0);
+  assert.equal(barBlend(10, 10, 2), 1);
+  assert.ok(barBlend(6, 10, 2) > 0.4 && barBlend(6, 10, 2) < 0.6);
+  // Colour a donut's back with red round the hole and blue at the rim: no triangle may jump.
+  const sources = { S1: { aspect: 1, length_mm: 20, width_mm: 20, hole_ratio: 0.3, colour: '#3a8f5a', uv_box: [0, 0, 1, 1] } };
+  const built = buildModel({ layout: 'pendant', parts: [{ id: 's', type: 'donut', thickness: 4, material: { photo: 'S1' } }] }, { photos: { S1: null }, sources, check: false });
+  const [, rest] = built.stones.get('s').object.children;
+  const g = rest.geometry.clone();
+  const red = new THREE.Color(1, 0, 0), blue = new THREE.Color(0, 0, 1);
+  vertexRimColours(g, 10, 3, (from) => (from < 0.6 ? red : blue));
+  const pos = g.attributes.position, col = g.attributes.color;
+  let worst = 0, mixed = 0;
+  for (let i = 0; i + 2 < pos.count; i += 3) {
+    const reds = [0, 1, 2].map((k) => col.getX(i + k));
+    worst = Math.max(worst, Math.max(...reds) - Math.min(...reds));
+    if (reds.some((v) => v > 0.05 && v < 0.95)) mixed++;
+  }
+  assert.ok(worst < 0.25, `a triangle changes colour by ${worst} (a hard switch gives 1)`);
+  assert.ok(mixed > 100, 'the back blends over many triangles');
+  // The rim and the bore keep their own band.
+  for (let i = 0; i < pos.count; i++) {
+    const rho = Math.hypot(pos.getX(i), pos.getY(i));
+    if (rho > 9.5) assert.equal(col.getZ(i), 1);
+    if (rho < 3.5) assert.equal(col.getX(i), 1);
+  }
+});
+
+test('findings a layout adds stand on the piece; a combination that cannot hold is reported', () => {
+  // A brooch pin on a bare stone, on a bezel-set stone and behind a plaque: hinge and catch reach the back.
+  for (const parts of [[cab], [cab, { type: 'bezel', around: 's' }], [{ id: 'p', type: 'plaque' }, { type: 'back-plate', around: 'p' }]]) {
+    assert.deepEqual(problemsOf({ layout: 'brooch', parts }), [], JSON.stringify(parts));
+  }
+  assert.deepEqual(problemsOf({ layout: 'hair-pin', parts: [cab, { type: 'bezel', around: 's' }] }), []);
+  assert.deepEqual(problemsOf({ layout: 'pendant', parts: [{ id: 'd', type: 'donut' }, { type: 'bail', style: 'tube' }] }), [], 'a tube bail stands on the stone, not in it');
+  const petals = problemsOf({ layout: 'ring', parts: [{ id: 'b', type: 'bead' }, { type: 'petals', around: 'b' }] });
+  assert.equal(petals.length, 1, petals.join(' | '));
+  assert.match(petals[0], /^part 2 \(petals\): does not touch the piece \(\d\.\d\d mm from the piece\)$/);
 });

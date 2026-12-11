@@ -52,6 +52,11 @@ pub fn get(path: &str) -> Result<Vec<u8>> {
     Ok(bytes.to_vec())
 }
 
+/// Every asset path, in a fixed order.
+pub fn paths() -> impl Iterator<Item = &'static str> {
+    FILES.iter().map(|(p, _)| *p)
+}
+
 pub fn exists(path: &str) -> bool {
     FILES.iter().any(|(p, _)| *p == path)
 }

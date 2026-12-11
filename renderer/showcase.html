@@ -13,6 +13,39 @@
 </head>
 <body>
 <div id="errors"></div>
+<script>
+// Watchdog, a classic script so that it runs even when the module below cannot: a script that fails to
+// load or stops with an error is reported to jdw at once (with the page's one-time token) instead of
+// leaving the showcase to wait for its deadline.
+(function () {
+  var token = new URLSearchParams(location.search).get('token'), sent = false;
+  function fail(message) {
+    if (sent || window.__jdwReported) return; // the page script already delivered or reported
+    sent = true;
+    var el = document.getElementById('errors');
+    el.textContent = message;
+    el.style.display = 'block';
+    document.title = 'failed';
+    if (!token) return;
+    fetch('/api/showcase/failed?token=' + encodeURIComponent(token), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ problems: [message] })
+    }).catch(function () {});
+  }
+  function why(e) {
+    var t = e.target;
+    if (t && t !== window && t.tagName === 'SCRIPT') return 'the renderer could not start: ' + ((t.src || '').split('/').pop().split('?')[0] || 'a script') + ' or a script it imports failed to load';
+    if (t && t !== window) return null; // an image or other resource: the page script names those itself
+    return 'the renderer stopped: ' + (e.message || 'script error') + (e.filename ? ' (' + e.filename.split('/').pop() + ':' + e.lineno + ')' : '');
+  }
+  addEventListener('error', function (e) { var m = why(e); if (m) fail(m); }, true);
+  addEventListener('unhandledrejection', function (e) { fail('the renderer stopped: ' + ((e.reason && e.reason.message) || e.reason)); });
+  addEventListener('load', function () {
+    setTimeout(function () { if (!window.__jdwStarted) fail('the renderer could not start: its scripts did not load'); }, 3000);
+  });
+})();
+</script>
 <script type="module" src="./showcase.js"></script>
 </body>
 </html>

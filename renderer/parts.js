@@ -2,6 +2,8 @@
 // checked reader, reports bad values through ctx.error, and returns an Object3D in the setting's
 // coordinates (millimetres, the stone faces +Z). Findings are built in layouts.js.
 import * as THREE from 'three';
+import catalog from './parts.json' with { type: 'json' };
+import { meleeSpec } from './materials.js';
 import {
   outline, offset, atClock, bounds2, shapeOf, planarUV, domeGeometry, facetedGeometry, tube,
   leafGeometry, spiralPoints, perimeter, resample, normalAt, ringSurface, ringSlice, domeRings, slabRings,
@@ -9,10 +11,41 @@ import {
 
 const DEG = Math.PI / 180;
 
-/** Checked parameter reader for one part. */
+/** Edit distance between two short words, a swap of neighbouring letters counting once ("hieght"). */
+function editDistance(a, b) {
+  const d = Array.from({ length: a.length + 1 }, (_, i) => Array.from({ length: b.length + 1 }, (_, j) => (i === 0 ? j : j === 0 ? i : 0)));
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+    }
+  }
+  return d[a.length][b.length];
+}
+
+/** "; did you mean x?" for the nearest of `known` within two edits, else the list of what is taken. */
+export function suggestion(word, known, what) {
+  let best = null, bestD = 3;
+  for (const k of known) {
+    const d = editDistance(String(word).toLowerCase(), k.toLowerCase());
+    if (d < bestD && d < String(word).length) { best = k; bestD = d; }
+  }
+  if (best) return `; did you mean ${best}?`;
+  return known.length ? ` (${what}: ${known.join(', ')})` : '';
+}
+
+/** Checked parameter reader for one part. It records every key it is asked for (`read`). */
 export function reader(part, label, error) {
+  const read = new Set(['type', 'id']);
   return {
+    read,
+    /** The raw value of a key that is checked elsewhere (material, gem, around, bead). */
+    raw(name) {
+      read.add(name);
+      return part[name];
+    },
     num(name, def, min, max) {
+      read.add(name);
       const v = part[name];
       if (v === undefined) return def;
       if (typeof v !== 'number' || !Number.isFinite(v) || v < min || v > max) {
@@ -26,21 +59,24 @@ export function reader(part, label, error) {
       return Math.round(v);
     },
     str(name, def, allowed) {
+      read.add(name);
       const v = part[name];
       if (v === undefined) return def;
       if (typeof v !== 'string' || (allowed && !allowed.includes(v))) {
-        error(`${label}: ${name} must be one of ${allowed.join(', ')}, got ${JSON.stringify(v)}`);
+        error(`${label}: ${name} must be ${allowed ? `one of ${allowed.join(', ')}` : 'a string'}, got ${JSON.stringify(v)}`);
         return def;
       }
       return v;
     },
     bool(name, def) {
+      read.add(name);
       const v = part[name];
       if (v === undefined) return def;
       if (typeof v !== 'boolean') { error(`${label}: ${name} must be true or false`); return def; }
       return v;
     },
     vec(name) {
+      read.add(name);
       const v = part[name];
       if (v === undefined) return null;
       if (!Array.isArray(v) || v.length !== 3 || !v.every((x) => typeof x === 'number' && Number.isFinite(x) && Math.abs(x) <= 500)) {
@@ -50,6 +86,24 @@ export function reader(part, label, error) {
       return new THREE.Vector3(...v);
     },
   };
+}
+
+/**
+ * After a part is built: reports every key of the part that nothing read, and records the keys read
+ * for its type in `ctx.reads`. A key the catalogue lists for the type but that this placement did not
+ * read (position on a leaf placed around a stone) is "not used"; any other key is unknown.
+ */
+export function finishPart(part, r, label, ctx, type = part.type, known = catalog.parts[type]?.params ?? []) {
+  if (ctx.reads) {
+    const set = ctx.reads.get(type) ?? new Set();
+    r.read.forEach((k) => { if (k !== 'type' && k !== 'id') set.add(k); });
+    ctx.reads.set(type, set);
+  }
+  for (const key of Object.keys(part)) {
+    if (r.read.has(key)) continue;
+    if (known.includes(key)) ctx.error(`${label}: ${key} is not used in this placement (it has no effect; remove it)`);
+    else ctx.error(`${label}: unknown parameter ${key}${suggestion(key, known, `${type} reads`)}`);
+  }
 }
 
 function mesh(geometry, material) {
@@ -147,6 +201,7 @@ function photoSolid(part, src, ctx, solid, pts, width, length) {
   const m = new THREE.Group();
   const over = mesh(fadeGeo, ctx.material({ photo, fill, fade: true }));
   over.castShadow = over.receiveShadow = false;
+  over.userData.overlay = true; // drawn over the side under it: not a surface of its own (construction check)
   m.add(
     mesh(ringSlice(g, n, -1, face), ctx.material({ photo, fill })),
     mesh(ringSlice(sideGeo, n, face, null), ctx.material(colours ? { color: fill, kind: 'stone-rim' } : { photo, fill, lit: true })),
@@ -388,8 +443,17 @@ function ringSampler(image, uvBox) {
   };
 }
 
-/** Vertex colours for a donut's edge (outer band of the photo) and bore (band round the hole). */
-function vertexRimColours(g, R, h, ringFrom) {
+/**
+ * How far a point at radius `rho` of a donut (hole radius h, outer radius R) is from the hole towards
+ * the rim, 0 to 1: the bore and its rounded edge are 0, the rim and its edge 1, and the back between
+ * them changes smoothly (a hard switch at mid-bar drew a sawtooth ring along the triangles there).
+ */
+export function barBlend(rho, R, h) {
+  return THREE.MathUtils.smoothstep((rho - h) / Math.max(1e-6, R - h), 0.2, 0.8);
+}
+
+/** Vertex colours for a donut's edge (outer band of the photo), bore (band round the hole) and back. */
+export function vertexRimColours(g, R, h, ringFrom) {
   const pos = g.attributes.position;
   // RGBA (itemSize 4): the path tracer's geometry merge mishandles 3-component colours (they come out
   // black); raster rendering reads either.
@@ -398,7 +462,8 @@ function vertexRimColours(g, R, h, ringFrom) {
     const x = pos.getX(i), y = pos.getY(i);
     const rho = Math.hypot(x, y);
     const a = Math.atan2(y, x);
-    const c = rho > (R + h) / 2 ? ringFrom(0.72, 0.92, a) : ringFrom(Math.min(0.95, (h / R) * 1.15), Math.min(0.98, (h / R) * 1.6), a);
+    const inner = ringFrom(Math.min(0.95, (h / R) * 1.15), Math.min(0.98, (h / R) * 1.6), a);
+    const c = inner.clone().lerp(ringFrom(0.72, 0.92, a), barBlend(rho, R, h));
     col[i * 4] = c.r; col[i * 4 + 1] = c.g; col[i * 4 + 2] = c.b; col[i * 4 + 3] = 1;
   }
   g.setAttribute('color', new THREE.BufferAttribute(col, 4));
@@ -412,7 +477,7 @@ function rimUV(g, R, h, box, imageBox) {
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i), y = pos.getY(i);
     const rho = Math.hypot(x, y) || 1;
-    const target = rho > (R + h) / 2 ? R * 0.94 : Math.min(h * 1.12, (R + h) / 2);
+    const target = THREE.MathUtils.lerp(Math.min(h * 1.12, (R + h) / 2), R * 0.94, barBlend(rho, R, h));
     sampled[i * 3] = (x / rho) * target;
     sampled[i * 3 + 1] = (y / rho) * target;
   }
@@ -451,7 +516,7 @@ builders.faceted = (part, r, ctx) => {
 // ---------- parts around a stone ----------
 
 function around(part, r, ctx, label) {
-  const id = part.around ?? [...ctx.stones.keys()][0];
+  const id = r.raw('around') ?? [...ctx.stones.keys()][0];
   const stone = id !== undefined ? ctx.stones.get(id) : undefined;
   if (!stone) {
     ctx.error(`${label}: around must name a stone defined earlier${id ? `, ${id} is not one` : ''}`);
@@ -589,7 +654,7 @@ builders.halo = (part, r, ctx, label) => {
   const s = around(part, r, ctx, label); if (!s) return null;
   const size = r.num('stone_size', 1.3, 0.5, 6);
   const gap = r.num('gap', 0.35, 0, 10);
-  const gemMat = ctx.material(part.gem, 'diamond');
+  const gemMat = ctx.material(meleeSpec(r.raw('gem')));
   const mat = metalOf(part, ctx);
   const path = offset(s.outline, gap + size / 2 + 0.1);
   const count = Math.max(6, Math.floor(perimeter(path) / (size * 1.1)));
@@ -601,7 +666,8 @@ builders.halo = (part, r, ctx, label) => {
     st.position.set(p.x, p.y, z);
     g.add(st);
   });
-  g.add(wall(offset(s.outline, gap + size + 0.3), offset(s.outline, gap), z - size * 0.6, size * 0.55, mat, 0.08));
+  // The seat reaches the stone's edge, so the halo is joined to the stone it surrounds.
+  g.add(wall(offset(s.outline, gap + size + 0.3), offset(s.outline, 0.03), z - size * 0.6, size * 0.55, mat, 0.08));
   return g;
 };
 
@@ -664,8 +730,9 @@ function placeOrnament(part, r, ctx, label, obj, defaultOffset = 0, onGirdle = f
     const off = r.num('offset', defaultOffset, -50, 100);
     const { point: p, normal: n } = atClock(s.outline, deg);
     const holder = follow(s);
-    // Flat ornaments sit just behind the girdle; stones (accents) on it.
-    const defZ = onGirdle ? s.girdle : s.girdle - Math.min(1, (s.girdle - s.back) * 0.5);
+    // Flat ornaments sit just behind the girdle, where the stone is still at its full outline; stones
+    // (accents) on it.
+    const defZ = onGirdle ? s.girdle : s.girdle - Math.min(0.3, (s.girdle - s.back) * 0.5);
     g.position.set(p.x + n.x * off, p.y + n.y * off, r.num('z', defZ, -100, 100));
     g.rotation.z = Math.atan2(n.y, n.x);
     holder.add(g);
@@ -706,7 +773,8 @@ builders.petals = (part, r, ctx, label) => {
       const idx = s.outline.reduce((best, v, j) => (v.distanceToSquared(q) < s.outline[best].distanceToSquared(q) ? j : best), 0);
       const n = normalAt(s.outline, idx);
       const holder = new THREE.Group();
-      holder.position.set(q.x, q.y, s.back - 0.3 + row * 0.35);
+      // A donut's back curves away at its rim: the petals are let a little further into it.
+      holder.position.set(q.x, q.y, s.back - 0.15 + Math.min(0.45, (s.hole?.round ?? 0) * 0.17) + row * 0.35);
       holder.rotation.z = Math.atan2(n.y, n.x);
       const petal = mesh(geo, mat);
       petal.rotation.y = -(tilt + row * 12) * DEG;
@@ -736,29 +804,32 @@ builders.cloud = (part, r, ctx, label) => {
   // Ruyi cloud: two scrolls curling inward joined by a crown arc.
   const left = spiralPoints(size * 0.5, 1.25).map((p) => new THREE.Vector3(p.x + size * 0.5, p.y + size * 0.15, 0));
   const right = left.map((p) => new THREE.Vector3(-p.x + size * 1.0, p.y, 0));
+  // The crown springs from the outermost point of each scroll (0.415 × size from the middle).
   const arc = [];
   for (let i = 0; i <= 20; i++) {
     const a = Math.PI * (i / 20);
-    arc.push(new THREE.Vector3(size * 0.5 - Math.cos(a) * size * 0.5, size * 0.15 + Math.sin(a) * size * 0.42, 0));
+    arc.push(new THREE.Vector3(size * 0.5 - Math.cos(a) * size * 0.415, size * 0.15 + Math.sin(a) * size * 0.42, 0));
   }
   [left, right, arc].forEach((pts) => g.add(mesh(tube(pts, t / 2), mat)));
   g.rotation.z = -Math.PI / 2;
   g.position.x = 0;
-  return placeOrnament(part, r, ctx, label, g, 0);
+  return placeOrnament(part, r, ctx, label, g, -0.4);
 };
 
 builders.scroll = (part, r, ctx, label) => {
   const size = r.num('size', 6, 1, 60);
   const turns = r.num('turns', 1.6, 0.5, 4);
   const t = r.num('thickness', Math.max(0.35, size * 0.07), 0.15, 4);
-  const obj = mesh(tube(spiralPoints(size, turns).map((p) => new THREE.Vector3(-p.x - size, p.y, p.z)), t / 2), metalOf(part, ctx));
-  return placeOrnament(part, r, ctx, label, obj, 0);
+  // The spiral starts on the stone and curls outward, like the other ornaments.
+  const obj = mesh(tube(spiralPoints(size, turns).map((p) => new THREE.Vector3(-p.x, p.y, p.z)), t / 2), metalOf(part, ctx));
+  return placeOrnament(part, r, ctx, label, obj, -0.3);
 };
 
 builders.granules = (part, r, ctx, label) => {
   const s = around(part, r, ctx, label); if (!s) return null;
   const size = r.num('size', 0.9, 0.2, 6);
-  const off = r.num('offset', 1.2, -10, 40);
+  // By default each bead overlaps the stone's edge a little, so that it is joined to it.
+  const off = r.num('offset', size * 0.4, -10, 40);
   const path = offset(s.outline, off);
   const count = r.int('count', Math.max(8, Math.floor(perimeter(path) / (size * 1.6))), 3, 400);
   const mat = metalOf(part, ctx);
@@ -785,9 +856,9 @@ function accentStone(size, gemMat, metalMat) {
 
 builders.accent = (part, r, ctx, label) => {
   const size = r.num('size', 2, 0.5, 15);
-  const obj = accentStone(size, ctx.material(part.gem, 'diamond'), metalOf(part, ctx));
+  const obj = accentStone(size, ctx.material(meleeSpec(r.raw('gem'))), metalOf(part, ctx));
   obj.position.x = size / 2;
-  return placeOrnament(part, r, ctx, label, obj, 0.1, true);
+  return placeOrnament(part, r, ctx, label, obj, 0, true);
 };
 
 builders['accent-row'] = (part, r, ctx, label) => {
@@ -795,12 +866,12 @@ builders['accent-row'] = (part, r, ctx, label) => {
   const size = r.num('size', 1.5, 0.5, 10);
   const from = r.num('from', -45, -360, 360);
   const to = r.num('to', 45, -360, 360);
-  const gap = r.num('gap', 0.5, -5, 30);
+  const gap = r.num('gap', 0.15, -5, 30);
   const path = offset(s.outline, gap + size / 2);
   const span = Math.abs(to - from);
   const count = r.int('count', Math.max(2, Math.round((perimeter(path) * span) / 360 / (size * 1.15))), 1, 200);
   const g = follow(s);
-  const gemMat = ctx.material(part.gem, 'diamond');
+  const gemMat = ctx.material(meleeSpec(r.raw('gem')));
   const mat = metalOf(part, ctx);
   for (let i = 0; i < count; i++) {
     const deg = count === 1 ? from : from + ((to - from) * i) / (count - 1);
@@ -826,8 +897,13 @@ export function buildPart(part, index, ctx) {
     return null;
   }
   const r = reader(part, label, ctx.error);
+  r.raw('material'); // every builder resolves its material through ctx.material, which checks it
   const obj = build(part, r, ctx, label);
   if (obj && STONE_TYPES.includes(part.type)) applyTransform(obj, r);
-  if (obj) obj.userData.partLabel = label;
+  if (obj) {
+    obj.userData.partLabel = label;
+    obj.userData.partType = part.type;
+    finishPart(part, r, label, ctx);
+  }
   return obj;
 }

@@ -2,7 +2,8 @@
 
 ## Diversity matrix
 
-Before writing any spec, fill this table (in your head or a scratch file, not in chat):
+Before writing any spec, fill this table. The matrix itself stays out of the chat (in your head);
+the plan it produces does not: the user gets the pre-draft message described below.
 
 | axis | values to spread across the round |
 |---|---|
@@ -16,7 +17,9 @@ Before writing any spec, fill this table (in your head or a scratch file, not in
 | cultural influence | Chinese, Japanese, Vietnamese, European, contemporary |
 | intended use | daily wear, occasion, gift, collector piece, men's |
 
-Rule: any two concepts differ on **at least three axes**, unless the user asked for close variants.
+Rule for an **exploration round**: any two concepts differ on **at least three axes**. Refinement
+rounds (one change, fusion, "more like 02", materials only) follow
+[refinement.md](refinement.md) §Round types instead.
 Changing only the metal colour, camera angle or background is not a different concept. When the
 user fixes an axis (for example "all rings", "18K yellow"), spread the remaining axes harder.
 
@@ -30,7 +33,21 @@ For each planned concept answer, in one line each:
 - Does it serve the stone? Ornaments behind or beside it, never hiding its best area.
 - Is the idea expressible with the parts library? If not, approximate and record it in `limitations`.
 
-Revise once, then write the drafts.
+Revise once.
+
+## The pre-draft message (in chat, before the first draft)
+
+One message, in the user's language, then continue without waiting for an answer:
+
+- the mode (text-to-design, smart suggestion, creative design, reference design);
+- two lines on what you see in the stone, without grading claims;
+- assumptions: the stone's size when it was not given ("I assume about 18 mm across and 4 mm thick"),
+  with the size question in the same message when the size changes which jewelry types suit the
+  stone, and anything else you decided for the user;
+- one line per planned concept: number, name, category, the idea.
+
+The end-of-round message may refer to this list ("03 became a pendant because…") only because the
+user has seen it. Never ask for the size, or any other input the plan depended on, after the round.
 
 ## Mode playbooks
 
@@ -40,11 +57,15 @@ presets when the user gave none and say which. Spread jewelry types if the user 
 
 ### Smart
 The user gave only a stone. Read its shape, size, colour, translucency, marks and any hole, then
-propose **types that suit it** and say why in each rationale. Typical fits:
+propose **types that suit it** and say why in each rationale. Size decides a lot here (a bracelet
+centre is 10–16 mm across, a pendant donut 18–30 mm): when it is unknown, state your assumption and
+ask in the pre-draft message. Typical fits:
 - oval/round cabochon → pendant, ring, brooch, earrings if a pair;
 - donut / peace buckle → threaded first: chain through the hole, cord lark's head with wrapped
   knots, bracelet centre on a braided cord or fine chain with spacer beads; then bail or frame
-  pendants for variety;
+  pendants for variety. Read the matching example by exact path before drafting:
+  `${CLAUDE_PLUGIN_ROOT}/examples/donut-gold-chain.json`, `donut-cord-larks-head.json`,
+  `donut-red-braided-bracelet.json`, `donut-gold-chain-bracelet.json`;
 - plaque (pai) → pendant on cord or chain, brooch;
 - bead(s) → earring drops, bracelet, pendant drop;
 - bangle → bangle with or without metal accents;
