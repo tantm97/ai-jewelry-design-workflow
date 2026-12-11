@@ -3,11 +3,11 @@
 import * as THREE from 'three';
 
 const METALS = {
-  'gold-18k-yellow': { color: 0xe9bd62, roughness: 0.15 },
+  'gold-18k-yellow': { color: 0xf8da84, roughness: 0.17 },
   'gold-18k-rose': { color: 0xeaa58a, roughness: 0.16 },
   'gold-18k-white': { color: 0xdedcd6, roughness: 0.13 },
-  'gold-14k-yellow': { color: 0xe2c07a, roughness: 0.16 },
-  'gold-24k': { color: 0xf3bf3a, roughness: 0.14 },
+  'gold-14k-yellow': { color: 0xf0d8a0, roughness: 0.17 },
+  'gold-24k': { color: 0xfac84a, roughness: 0.16 },
   platinum: { color: 0xd5d6d6, roughness: 0.12 },
   'silver-925': { color: 0xebebeb, roughness: 0.18 },
 };
@@ -42,7 +42,7 @@ const OPAQUE = {
   amber: { color: 0xd88a1c, roughness: 0.1, transmission: 0.5, ior: 1.54, attenuation: 0xa05a00 },
 };
 
-const CORDS = { red: 0xb80d1c, black: 0x161616, brown: 0x5a3820, gold: 0xc9a34a, green: 0x1f5a35, white: 0xeeeeea };
+const CORDS = { red: 0xc2131f, black: 0x161616, brown: 0x5a3820, gold: 0xc9a34a, green: 0x1f5a35, white: 0xeeeeea };
 
 export function metalNames() {
   return Object.keys(METALS);
@@ -92,6 +92,35 @@ function noiseTexture(colours, seed, size = 256) {
 }
 
 /**
+ * Normal map of a woven satin cord: two families of strands crossing over and under. One tile is one
+ * circumference square, which is how the cords' UVs count (threads.js).
+ */
+function cordWeave(size = 128, strands = 4) {
+  if (typeof document === 'undefined') return null; // tests run without a DOM
+  const height = (x, y) => {
+    const u = (((x + size) % size) / size) * strands, v = (((y + size) % size) / size) * strands;
+    const p = u + v, q = u - v + strands;
+    const over = (Math.floor(p) + Math.floor(q)) % 2 === 0;
+    const [across, along] = over ? [p, q] : [q, p];
+    return Math.sin(Math.PI * (across % 1)) ** 0.6 * (0.6 + 0.4 * Math.sin(Math.PI * (along % 1)));
+  };
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const g = c.getContext('2d');
+  const img = g.createImageData(size, size);
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const n = new THREE.Vector3((height(x - 1, y) - height(x + 1, y)) * 3, (height(x, y + 1) - height(x, y - 1)) * 3, 1).normalize();
+    const i = (y * size + x) * 4;
+    img.data[i] = 127.5 + n.x * 127.5; img.data[i + 1] = 127.5 + n.y * 127.5; img.data[i + 2] = 127.5 + n.z * 127.5; img.data[i + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = 8;
+  return t;
+}
+
+/**
  * Colours a material with 3D value noise in object space (millimetres), mixing colour a and b with
  * patches of c: veins and mottling continue round edges instead of streaking like a flat map.
  */
@@ -132,6 +161,7 @@ float jfbm(vec3 p) { float v = 0.0, a = 0.5; for (int k = 0; k < 5; k++) { v += 
 export function createMaterials(photos, error) {
   const cache = new Map();
   let seed = 1;
+  let weave = null;
 
   function metal(name) {
     const m = METALS[name];
@@ -174,7 +204,7 @@ export function createMaterials(photos, error) {
     });
   }
 
-  function photo(id, fill, lit = false) {
+  function photo(id, fill, lit = false, fade = false) {
     if (!Object.hasOwn(photos, id)) {
       error(`photo source ${id} is not a stone source of this project`);
       return new THREE.MeshStandardMaterial({ color: 0x888888 });
@@ -188,6 +218,8 @@ export function createMaterials(photos, error) {
       // On a solid that already has the stone's shape (a donut), nothing is cut away: where the
       // cut-out is transparent (its feathered rim, the hole's edge) the stone's own colour shows.
       const m = new THREE.MeshBasicMaterial({ color: 0xffffff, map: tex, toneMapped: false });
+      // Just outside the face the photo fades (vertex alpha) into the lit side drawn under it.
+      if (fade) m.setValues({ vertexColors: true, transparent: true, depthWrite: false });
       m.userData.fill = new THREE.Color(fill);
       m.onBeforeCompile = (shader) => {
         shader.uniforms.fillColor = { value: m.userData.fill };
@@ -219,11 +251,16 @@ export function createMaterials(photos, error) {
       else if (Object.hasOwn(GEMS, s)) m = gem(s);
       else if (Object.hasOwn(OPAQUE, s)) m = opaque(s);
       else if (s.startsWith('cord-') && Object.hasOwn(CORDS, s.slice(5))) {
-        // Satin cord: soft sheen along the fibres rather than a rubbery matte.
-        m = new THREE.MeshPhysicalMaterial({ color: CORDS[s.slice(5)], roughness: 0.5, sheen: 0.9, sheenRoughness: 0.35, sheenColor: new THREE.Color(CORDS[s.slice(5)]).lerp(new THREE.Color(0xffffff), 0.35) });
+        // Matte satin cord: a woven surface with a faint sheen of its own colour, no plastic gloss.
+        const colour = new THREE.Color(CORDS[s.slice(5)]);
+        weave ??= cordWeave();
+        m = new THREE.MeshPhysicalMaterial({
+          color: colour, roughness: 0.62, specularIntensity: 0.6, normalMap: weave, normalScale: new THREE.Vector2(0.6, 0.6),
+          sheen: 0.3, sheenRoughness: 0.5, sheenColor: colour.clone().lerp(new THREE.Color(0xffffff), 0.2),
+        });
       }
     } else if (s && typeof s === 'object') {
-      if (typeof s.photo === 'string') m = photo(s.photo, typeof s.fill === 'string' && /^#[0-9a-fA-F]{6}$/.test(s.fill) ? s.fill : null, s.lit === true);
+      if (typeof s.photo === 'string') m = photo(s.photo, typeof s.fill === 'string' && /^#[0-9a-fA-F]{6}$/.test(s.fill) ? s.fill : null, s.lit === true, s.fade === true);
       else if (typeof s.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(s.color)) {
         const metallic = s.kind === 'metal';
         if (s.kind === 'stone-rim') {

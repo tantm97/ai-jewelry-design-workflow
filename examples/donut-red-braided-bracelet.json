@@ -40,7 +40,7 @@
       {
         "type": "bracelet-thread",
         "material": "cord-red",
-        "thickness": 0.8,
+        "thickness": 1,
         "bead": {
           "size": 3.5,
           "material": "gold-18k-yellow"
@@ -49,7 +49,7 @@
       {
         "type": "braided-band",
         "color": "red",
-        "width": 5,
+        "width": 3.8,
         "thickness": 2
       }
     ]

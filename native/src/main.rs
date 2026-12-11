@@ -15,6 +15,7 @@ mod segment;
 mod server;
 mod showcase;
 mod sources;
+mod trace;
 
 use clap::{Args, Parser, Subcommand};
 use error::{JdwError, Result};
@@ -146,6 +147,21 @@ enum SourceCmd {
         size: Option<String>,
         #[arg(long, default_value = "")]
         note: String,
+        /// Where the stone is, when it is not alone on a plain background: cx,cy,rx,ry[,degrees] as
+        /// fractions of the photo's width and height.
+        #[arg(long, value_name = "CX,CY,RX,RY", allow_hyphen_values = true)]
+        stone: Option<String>,
+        /// Where the stone's through-hole is: cx,cy,rx,ry, like --stone.
+        #[arg(
+            long,
+            value_name = "CX,CY,RX,RY",
+            requires = "stone",
+            allow_hyphen_values = true
+        )]
+        hole: Option<String>,
+        /// Only draw the stone's outline on the photo; add nothing.
+        #[arg(long)]
+        check: bool,
     },
 }
 
@@ -257,15 +273,32 @@ fn run(cli: Cli) -> Result<()> {
             role,
             size,
             note,
+            stone,
+            hole,
+            check,
         }) => {
             let (dir, _) = project::open(&root, &id)?;
             let size = size.as_deref().map(sources::parse_size).transpose()?;
-            let s = sources::add(&dir, &file, &role, size, &note)?;
+            let hint = stone
+                .map(|s| sources::Hint::parse(&s, hole.as_deref()))
+                .transpose()?;
+            if check {
+                if role != "stone" {
+                    return error::fail("--check is only for a stone photo (--role stone)");
+                }
+                print(&serde_json::to_value(sources::check(
+                    &dir,
+                    &file,
+                    hint.as_ref(),
+                )?)?);
+                return Ok(());
+            }
+            let s = sources::add(&dir, &file, &role, size, &note, hint.as_ref())?;
             let mut v = serde_json::to_value(&s)?;
             if let Some(st) = s.stone.as_ref() {
                 v["cutout_file"] = json!(dir.join("sources").join(&st.cutout));
-                if st.confidence < 0.6 {
-                    v["warning"] = json!("low-confidence cut-out: check the cut-out image, or retake the photo on a plain background");
+                if st.confidence < segment::CHECK_BELOW {
+                    v["warning"] = json!("low-confidence cut-out: look at the cut-out image, then give or correct the --stone hint, or retake the photo");
                 }
             }
             if let Some(o) = v.get_mut("stone").and_then(Value::as_object_mut) {
@@ -373,7 +406,7 @@ fn run(cli: Cli) -> Result<()> {
                     feedback::mark_delivered(path, s)?;
                 }
             }
-            print(&json!({ "pending": list }));
+            print(&json!({ "pending": list, "open_photo_requests": feedback::open_photos(&dir) }));
         }
         Cmd::Decide {
             project: id,

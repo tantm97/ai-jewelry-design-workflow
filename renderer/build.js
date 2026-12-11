@@ -82,7 +82,7 @@ export function stoneDisclosure(model) {
 export function captionNote(model) {
   const { photos, presets } = stoneDisclosure(model);
   const parts = [];
-  if (photos.length) parts.push(`stone from photo ${photos.join(', ')} · lighting and unseen sides reconstructed`);
+  if (photos.length) parts.push(`stone from photo ${photos.join(', ')} · lighting, rim and unseen sides reconstructed`);
   if (presets.length) parts.push(`simulated stone (${presets.join(', ')}) · conceptual visualisation`);
   return parts.length ? parts.join(' · ') : 'conceptual visualisation';
 }

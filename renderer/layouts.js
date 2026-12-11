@@ -3,7 +3,7 @@
 import * as THREE from 'three';
 import { tube, bandGeometry } from './geometry.js';
 import { reader, THREAD_TYPES } from './parts.js';
-import { holeOf, chainThrough, cordLoop, braceletThread, bandPath, braidedBand, chainLinks, chainRadius } from './threads.js';
+import { holeOf, chainThrough, cordLoop, braceletThread, bandPath, braidedBand, chainLinks, chainRadius, cordStrand, cordTube, hangStrand, resample3, wristTop } from './threads.js';
 import { minDistance } from './check.js';
 import { metalNames } from './materials.js';
 
@@ -43,6 +43,29 @@ export function viewFor(layout, view) {
   return { kind, dir: new THREE.Vector3(...v.dir).normalize(), up: new THREE.Vector3(...v.up) };
 }
 
+/** The box a picture of a built piece frames: without the chains, cords and sticks that run out of it. */
+export function frameOf(root) {
+  root.updateMatrixWorld(true);
+  const box = new THREE.Box3();
+  root.traverse((o) => {
+    if (!o.isMesh) return;
+    for (let p = o; p; p = p.parent) if (p.userData.noFrame) return;
+    box.expandByObject(o);
+  });
+  if (box.isEmpty()) box.set(new THREE.Vector3(-10, -10, -10), new THREE.Vector3(10, 10, 10));
+  return box;
+}
+
+/**
+ * Size of the picture in CSS pixels. A headless browser's viewport is shorter than its window while
+ * the page runs, but the screenshot shows the whole window: a capture is drawn for the window, or the
+ * piece would end in a straight cut above the caption.
+ */
+export function pictureSize(win, interactive) {
+  if (interactive) return [win.innerWidth, win.innerHeight];
+  return [Math.max(win.innerWidth, win.outerWidth || 0), Math.max(win.innerHeight, win.outerHeight || 0)];
+}
+
 function mesh(geometry, material) {
   const m = new THREE.Mesh(geometry, material);
   m.castShadow = true;
@@ -50,36 +73,10 @@ function mesh(geometry, material) {
   return m;
 }
 
-/** Catenary-like path from the hang point (through the bail) out of the frame, on one side. */
+/** One side of a chain hanging from the bail: it parts at the bail and grows steeper. */
 function strandPath(top, spread, side) {
-  const pts = [];
-  for (let i = 0; i <= 24; i++) {
-    const u = i / 24;
-    pts.push(new THREE.Vector3(side * (u * spread * 0.3 + u * u * spread * 0.85), top.y + u * spread * 1.4, top.z - u * 2));
-  }
-  return pts;
-}
-
-function links(path, link, material, style) {
-  const g = new THREE.Group();
-  const curve = new THREE.CatmullRomCurve3(path);
-  const len = curve.getLength();
-  const count = Math.min(220, Math.floor(len / (link * 0.8)));
-  const thick = Math.max(0.15, link * (style === 'box' ? 0.14 : 0.12));
-  // Box links are hollow square rings with a square wire section; cable and rope links are round.
-  const geo = style === 'box' ? new THREE.TorusGeometry(link * 0.5, thick, 4, 4).rotateZ(Math.PI / 4) : new THREE.TorusGeometry(link * 0.45, thick, 8, 18);
-  for (let i = 0; i < count; i++) {
-    const t = i / count;
-    const p = curve.getPointAt(t);
-    const tan = curve.getTangentAt(t);
-    const m = mesh(geo, material);
-    m.position.copy(p);
-    m.quaternion.setFromUnitVectors(new THREE.Vector3(1, 0, 0), tan);
-    m.rotateX((style === 'rope' ? i * 0.7 : i % 2) * (Math.PI / 2));
-    if (style === 'rope') m.scale.set(1, 0.7, 0.7);
-    g.add(m);
-  }
-  return g;
+  const height = spread * 3;
+  return hangStrand(top, side, height, { open: 0.7, steep: 0.26, reach: spread * 0.5, depth: (h) => top.z - (2 * h) / height });
 }
 
 const findings = {};
@@ -156,7 +153,7 @@ findings.chain = (r, ctx, box, out) => {
   const top = out.hang ?? new THREE.Vector3(0, box.max.y, 0);
   const spread = Math.max(20, box.max.x - box.min.x);
   const g = new THREE.Group();
-  [-1, 1].forEach((side) => g.add(links(strandPath(top, spread, side), link, ctx.material(r.part.material, ctx.metal), style)));
+  [-1, 1].forEach((side) => g.add(chainLinks(strandPath(top, spread, side), link, ctx.material(r.part.material, ctx.metal), style)));
   g.userData.noFrame = true;
   return g;
 };
@@ -170,8 +167,8 @@ findings.cord = (r, ctx, box, out) => {
   const mat = ctx.material(`cord-${color}`);
   const g = new THREE.Group();
   [-1, 1].forEach((side) => {
-    const path = strandPath(top, spread, side);
-    g.add(mesh(tube(path, thickness / 2), mat));
+    const path = cordStrand(top, side, spread * 0.6);
+    g.add(mesh(cordTube(path, thickness / 2), mat));
     const curve = new THREE.CatmullRomCurve3(path);
     for (let k = 1; k <= knots; k++) {
       const knot = mesh(new THREE.SphereGeometry(thickness * 1.1, 16, 12), mat);
@@ -223,7 +220,7 @@ findings['bracelet-chain'] = (r, ctx, box, out) => {
   }
   pts.push(pts[0].clone());
   out.bandTop = inner / 2 + link * 0.5;
-  return links(pts, link, ctx.material(r.part.material, ctx.metal), 'cable');
+  return chainLinks(pts, link, ctx.material(r.part.material, ctx.metal), 'cable', { hint: new THREE.Vector3(0, 1, 0), closed: true });
 };
 
 findings['earring-hook'] = (r, ctx, box, out) => {
@@ -449,24 +446,36 @@ function arrangeThreaded(layout, setting, parts, ctx, root) {
   }
   const built = braceletThread(stone, opts, ctx.material(tmat, ctx.metal), ctx.material(opts.beadMaterial, ctx.metal));
   const holder = new THREE.Group();
-  holder.position.copy(pivot.position);
   holder.rotation.copy(pivot.rotation);
   holder.add(built.group);
+  const place = () => {
+    holder.position.copy(pivot.position);
+    root.updateMatrixWorld(true);
+    return built.ends.map((e) => built.group.localToWorld(e.clone()).setX(0));
+  };
   add(holder, tl);
-  root.updateMatrixWorld(true);
-  const ends = built.ends.map((e) => built.group.localToWorld(e.clone()));
+  let ends = place();
 
+  // The band's centre line runs `clear` above the skin. A band thicker than the stone is tall
+  // lifts the stone, as it would on an arm, rather than cutting into the wrist.
+  const startAt = (clear) => {
+    const lift = Math.max(...ends.map((e) => wristTop(a, b, clear, e.z) + 0.05 - e.y));
+    if (lift > 0) { pivot.position.y += lift; ends = place(); }
+    return bandPath(ends[0], ends[1], a, b, clear);
+  };
   let band;
   if (bandPart.type === 'braided-band') {
     const color = br.str('color', 'red', ['red', 'black', 'brown', 'gold', 'green', 'white']);
     const width = br.num('width', 4, 1.5, 12);
     const th = br.num('thickness', 2, 0.8, 5);
-    band = braidedBand(bandPath(ends[0], ends[1], a + th / 2, b + th / 2), width, th, ctx.material(`cord-${color}`), new THREE.Vector3(1, 0, 0));
+    band = braidedBand(startAt(th / 2 + 0.2), width, th, ctx.material(`cord-${color}`), { inset: built.beadRadius });
   } else {
     const style = br.str('style', 'cable', ['cable', 'rope', 'box']);
     const link = br.num('link', 1.6, 0.6, 6);
-    const rc = chainRadius(link, style);
-    band = chainLinks(bandPath(ends[0], ends[1], a + rc, b + rc), link, ctx.material(bandPart.material, ctx.metal), style);
+    const path = resample3(startAt(chainRadius(link, style) + 0.05), 0.1);
+    // The first link hooks into the bead instead of starting at its centre.
+    const skip = Math.round((built.beadRadius + link * 0.3) / 0.1);
+    band = chainLinks(path.slice(skip, path.length - skip), link, ctx.material(bandPart.material, ctx.metal), style, { hint: new THREE.Vector3(0, 1, 0) });
   }
   band.userData.noFrame = true;
   add(band, bl);

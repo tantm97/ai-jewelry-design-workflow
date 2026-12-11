@@ -10,8 +10,10 @@ use crate::fsx;
 use crate::ids;
 use crate::project;
 use crate::server;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -20,6 +22,156 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const SCENES: [&str; 5] = ["studio", "bokeh-blue", "bokeh-warm", "suede", "wrist"];
 const WRIST_LAYOUTS: [&str; 2] = ["bracelet", "bangle"];
 const DEADLINE: Duration = Duration::from_secs(600);
+/// How often a working command refreshes its status records, and the age at which a record that
+/// still says queued or running is taken as left by a stopped process.
+const BEAT: Duration = Duration::from_secs(5);
+const STALE_SECS: u64 = 30;
+
+/// The scenes that suit a layout.
+pub fn scenes_for(layout: &str) -> Vec<&'static str> {
+    SCENES
+        .into_iter()
+        .filter(|s| *s != "wrist" || WRIST_LAYOUTS.contains(&layout))
+        .collect()
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// What the newest showcase command did for one concept and scene:
+/// rounds/<n>/showcase/status/<id>-<scene>.json.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Record {
+    pub concept: String,
+    pub scene: String,
+    /// queued, running, done or failed.
+    pub state: String,
+    /// When the command started.
+    pub created: String,
+    /// Unix seconds of the last sign of life.
+    pub beat: u64,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl Record {
+    fn unfinished(&self) -> bool {
+        self.state == "queued" || self.state == "running"
+    }
+
+    /// A process is still working on it.
+    pub fn live(&self) -> bool {
+        self.unfinished() && unix_now().abs_diff(self.beat) <= STALE_SECS
+    }
+}
+
+fn record_path(dir: &Path, concept: &str, scene: &str) -> Option<PathBuf> {
+    let (r, _) = ids::parse_concept_id(concept)?;
+    SCENES.contains(&scene).then(|| {
+        ids::round_dir(dir, r)
+            .join("showcase")
+            .join("status")
+            .join(format!("{concept}-{scene}.json"))
+    })
+}
+
+/// The record of a concept and scene; None when absent, unreadable or not about this pair.
+pub fn record(dir: &Path, concept: &str, scene: &str) -> Option<Record> {
+    let rec: Record = fsx::read_json(&record_path(dir, concept, scene)?).ok()?;
+    let file_ok = rec
+        .file
+        .as_deref()
+        .is_none_or(|f| parse_file_name(f).as_deref() == Some(concept));
+    (rec.concept == concept && rec.scene == scene && file_ok).then_some(rec)
+}
+
+/// The status records of one command. Dropping it marks what was not finished as failed. A record
+/// that cannot be written is reported on stderr and never stops a render.
+struct Progress<'a> {
+    dir: &'a Path,
+    records: Vec<Record>,
+    last: Instant,
+}
+
+impl<'a> Progress<'a> {
+    fn start(dir: &'a Path, concept: &str, scenes: &[String]) -> Self {
+        let created = clock::now();
+        let records = scenes
+            .iter()
+            .map(|s| Record {
+                concept: concept.to_string(),
+                scene: s.clone(),
+                state: "queued".into(),
+                created: created.clone(),
+                beat: unix_now(),
+                file: None,
+                error: None,
+            })
+            .collect();
+        let p = Progress {
+            dir,
+            records,
+            last: Instant::now(),
+        };
+        p.records.iter().for_each(|r| p.write(r));
+        p
+    }
+
+    fn write(&self, r: &Record) {
+        if let Some(path) = record_path(self.dir, &r.concept, &r.scene) {
+            if let Err(e) = fsx::write_json(&path, r) {
+                eprintln!("jdw: {e}");
+            }
+        }
+    }
+
+    fn set(&mut self, i: usize, state: &str, file: Option<String>, error: Option<String>) {
+        if let Some(r) = self.records.get_mut(i) {
+            r.state = state.into();
+            r.beat = unix_now();
+            r.file = file;
+            r.error = error.map(|e| e.chars().take(600).collect());
+        }
+        if let Some(r) = self.records.get(i) {
+            self.write(r);
+        }
+    }
+
+    /// Refreshes the unfinished records, at most once per BEAT.
+    fn beat(&mut self) {
+        if self.last.elapsed() < BEAT {
+            return;
+        }
+        self.last = Instant::now();
+        for r in self.records.iter_mut().filter(|r| r.unfinished()) {
+            r.beat = unix_now();
+        }
+        self.records
+            .iter()
+            .filter(|r| r.unfinished())
+            .for_each(|r| self.write(r));
+    }
+
+    fn fail_rest(&mut self, why: &str) {
+        for i in 0..self.records.len() {
+            if self.records[i].unfinished() {
+                self.set(i, "failed", None, Some(why.to_string()));
+            }
+        }
+    }
+}
+
+impl Drop for Progress<'_> {
+    fn drop(&mut self) {
+        self.fail_rest("the command stopped before this image was finished");
+    }
+}
 
 pub struct Request<'a> {
     pub concept: &'a str,
@@ -28,8 +180,8 @@ pub struct Request<'a> {
     pub samples: u32,
 }
 
-/// Checks the request against the concept before any browser starts.
-pub fn check_request(layout: &str, scenes: &[String], size: u32, samples: u32) -> Result<()> {
+/// Every scene must exist and suit the layout.
+pub fn check_scenes(layout: &str, scenes: &[String]) -> Result<()> {
     for s in scenes {
         if !SCENES.contains(&s.as_str()) {
             return Err(JdwError::new(format!("unknown scene {s:?}"))
@@ -41,6 +193,12 @@ pub fn check_request(layout: &str, scenes: &[String], size: u32, samples: u32) -
             ));
         }
     }
+    Ok(())
+}
+
+/// Checks the request against the concept before any browser starts.
+pub fn check_request(layout: &str, scenes: &[String], size: u32, samples: u32) -> Result<()> {
+    check_scenes(layout, scenes)?;
     if !(600..=2400).contains(&size) {
         return fail("size must be from 600 to 2400 pixels");
     }
@@ -153,19 +311,38 @@ pub fn run(root: &Path, project_id: &str, req: &Request) -> Result<Value> {
     let (dir, _) = project::open(root, project_id)?;
     let concept = concepts::load(&dir, req.concept)?;
     let layout = concept["model"]["layout"].as_str().unwrap_or("");
-    let scenes: Vec<String> = if req.scenes.is_empty() {
+    let mut scenes: Vec<String> = if req.scenes.is_empty() {
         vec!["studio".to_string()]
     } else {
         req.scenes.to_vec()
     };
+    // A scene named twice is one image.
+    let mut seen = BTreeSet::new();
+    scenes.retain(|s| seen.insert(s.clone()));
     check_request(layout, &scenes, req.size, req.samples)?;
+    let progress = RefCell::new(Progress::start(&dir, req.concept, &scenes));
+    let outcome = render_scenes(&dir, project_id, &concept, &scenes, req, &progress);
+    if let Err(e) = &outcome {
+        progress.borrow_mut().fail_rest(&e.message);
+    }
+    outcome
+}
+
+fn render_scenes(
+    dir: &Path,
+    project_id: &str,
+    concept: &Value,
+    scenes: &[String],
+    req: &Request,
+    progress: &RefCell<Progress>,
+) -> Result<Value> {
     let (round, _) = ids::parse_concept_id(req.concept)
         .ok_or_else(|| JdwError::new(format!("invalid concept id {:?}", req.concept)))?;
-    let out_dir = ids::round_dir(&dir, round).join("showcase");
+    let out_dir = ids::round_dir(dir, round).join("showcase");
     fsx::create_dir(&out_dir)?;
     let browser = browser::find()?;
     let ctx = Arc::new(server::Ctx {
-        dir: dir.clone(),
+        dir: dir.to_path_buf(),
         project_id: project_id.to_string(),
         drafts: Vec::new(),
         reports: Mutex::new(HashMap::new()),
@@ -173,10 +350,11 @@ pub fn run(root: &Path, project_id: &str, req: &Request) -> Result<Value> {
     });
     let running = server::start(Arc::clone(&ctx), 0)?;
     let profile = std::env::temp_dir().join(format!("jdw-showcase-{}", std::process::id()));
-    let (photos, presets) = stones_of(&concept);
+    let (photos, presets) = stones_of(concept);
     let mut results = Vec::new();
-    for scene in &scenes {
+    for (i, scene) in scenes.iter().enumerate() {
         let started = Instant::now();
+        progress.borrow_mut().set(i, "running", None, None);
         let mut outcome = Err("not run".to_string());
         let mut samples = None;
         // A first headless launch with a new profile sometimes dies early: one retry.
@@ -197,6 +375,7 @@ pub fn run(root: &Path, project_id: &str, req: &Request) -> Result<Value> {
                 running.port, req.concept, req.size, req.samples
             );
             let done = || {
+                progress.borrow_mut().beat();
                 ctx.showcase
                     .lock()
                     .map(|m| m.get(&tok).is_some_and(|s| s.result.is_some()))
@@ -239,22 +418,29 @@ pub fn run(root: &Path, project_id: &str, req: &Request) -> Result<Value> {
                     "note": if photos.is_empty() {
                         "Conceptual visualisation; the stone is simulated with a preset.".to_string()
                     } else {
-                        "Conceptual visualisation; the stone's face shows the photo's own pixels, its sides, back and the lighting outside the face are reconstructed.".to_string()
+                        "Conceptual visualisation; the stone's face shows the photo's own pixels, its rim, sides, back and the lighting outside the face are reconstructed.".to_string()
                     },
                 });
                 fsx::write_json(&file.with_extension("json"), &meta)?;
+                let name = file.file_name().map(|n| n.to_string_lossy().to_string());
+                progress.borrow_mut().set(i, "done", name, None);
                 results.push(
                     json!({ "scene": scene, "file": file, "samples": samples, "seconds": seconds }),
                 );
             }
-            Err(e) => results.push(json!({ "scene": scene, "error": e, "seconds": seconds })),
+            Err(e) => {
+                progress
+                    .borrow_mut()
+                    .set(i, "failed", None, Some(e.clone()));
+                results.push(json!({ "scene": scene, "error": e, "seconds": seconds }));
+            }
         }
     }
     running.stop();
     let _ = std::fs::remove_dir_all(&profile);
     let failed = results.iter().filter(|r| r.get("error").is_some()).count();
     project::log(
-        &dir,
+        dir,
         "showcased",
         json!({ "concept": req.concept, "scenes": scenes, "failed": failed }),
     )?;
@@ -311,6 +497,49 @@ mod tests {
         assert!(parse_file_name("..-studio.png").is_none());
         assert!(parse_file_name("R1-02-studio.json").is_none());
         assert!(parse_file_name("R1-02-studio-x.png").is_none());
+    }
+
+    #[test]
+    fn status_records_follow_the_command() {
+        let dir = temp_root("status");
+        let scenes = vec!["studio".to_string(), "suede".to_string()];
+        let mut p = Progress::start(&dir, "R1-02", &scenes);
+        p.set(0, "running", None, None);
+        let rec = |s: &str| record(&dir, "R1-02", s).unwrap();
+        assert_eq!(rec("studio").state, "running");
+        assert_eq!(rec("suede").state, "queued");
+        assert!(rec("studio").live() && rec("suede").live());
+        p.set(0, "done", Some("R1-02-studio.png".into()), None);
+        assert_eq!(rec("studio").file.as_deref(), Some("R1-02-studio.png"));
+        assert!(!rec("studio").live());
+        // The command ends early: the scene it never reached is failed, the finished one is kept.
+        drop(p);
+        assert_eq!(rec("suede").state, "failed");
+        assert!(rec("suede").error.is_some());
+        assert_eq!(rec("studio").state, "done");
+    }
+
+    #[test]
+    fn abandoned_and_damaged_records() {
+        let dir = temp_root("status-bad");
+        let path = record_path(&dir, "R1-02", "studio").unwrap();
+        let write = |v: Value| fsx::write_json(&path, &v).unwrap();
+        let base = json!({ "concept": "R1-02", "scene": "studio", "state": "running",
+            "created": "2026-01-01T00:00:00Z", "beat": unix_now() - STALE_SECS - 5 });
+        write(base.clone());
+        assert!(!record(&dir, "R1-02", "studio").unwrap().live());
+        let mut other = base.clone();
+        other["concept"] = json!("R1-03");
+        write(other);
+        assert!(record(&dir, "R1-02", "studio").is_none());
+        let mut outside = base;
+        outside["file"] = json!("../../project.json");
+        write(outside);
+        assert!(record(&dir, "R1-02", "studio").is_none());
+        std::fs::write(&path, b"{ broken").unwrap();
+        assert!(record(&dir, "R1-02", "studio").is_none());
+        assert!(record_path(&dir, "../x", "studio").is_none());
+        assert!(record_path(&dir, "R1-02", "../x").is_none());
     }
 
     #[test]

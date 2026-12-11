@@ -7,7 +7,9 @@ import * as THREE from 'three';
 import { HDRLoader } from './vendor/HDRLoader.js';
 import { WebGLPathTracer, PhysicalCamera } from './vendor/three-gpu-pathtracer.module.js';
 import { buildModel, stoneDisclosure } from './build.js';
-import { buildScene, SCENES } from './scenes.js';
+import { buildScene, cameraPose, addLightTent, SCENES } from './scenes.js';
+import { frameOf } from './layouts.js';
+import { healSpecks } from './specks.js';
 
 const q = new URLSearchParams(location.search);
 const sceneName = q.get('scene') ?? 'studio';
@@ -51,6 +53,8 @@ function forPathTracing(root, photoTextures) {
   const convert = (m, mesh, index) => {
     if (m.isMeshBasicMaterial && m.map && photoTextures.has(m.map)) {
       faces.push({ mesh, index, material: m });
+      // The band where the photo fades into the lit side: only the side under it is traced.
+      if (m.transparent && m.vertexColors) { mesh.visible = false; return m; }
       // During tracing the face emits the photo's light so that reflections and bounce light match it.
       return new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0xffffff, emissiveMap: m.map, roughness: 0.3, alphaTest: m.alphaTest, alphaMap: m.alphaTest > 0 ? m.map : null });
     }
@@ -74,6 +78,7 @@ function forPathTracing(root, photoTextures) {
 /** Redraws photo faces on top of the traced image with the photo's own pixels, depth-tested. */
 function overlayPhotoFaces(renderer, scene, camera, faces) {
   if (!faces.length) return;
+  for (const f of faces) f.mesh.visible = true;
   const saved = new Map();
   scene.traverse((o) => { if (o.isMesh) saved.set(o, o.material); });
   const bg = scene.background;
@@ -131,31 +136,26 @@ async function main() {
 
   const scene = new THREE.Scene();
   scene.add(built.root);
-  built.root.updateMatrixWorld(true);
-  const box = new THREE.Box3();
-  built.root.traverse((o) => {
-    if (!o.isMesh) return;
-    for (let p = o; p; p = p.parent) if (p.userData.noFrame) return;
-    box.expandByObject(o);
-  });
+  const box = frameOf(built.root);
   const sphere = box.getBoundingSphere(new THREE.Sphere());
   const stoneBox = new THREE.Box3();
   for (const s of built.stones.values()) stoneBox.expandByObject(s.object);
 
-  const setup = buildScene(sceneName, { box, sphere, layout: built.layout, stoneBox, wrist: built.wrist });
+  const setup = buildScene(sceneName, { box, sphere, layout: built.layout, stoneBox, bottom: new THREE.Box3().setFromObject(built.root).min.y, wrist: built.wrist });
   scene.add(setup.group);
   scene.background = setup.background;
 
   const hdr = await new HDRLoader().setDataType(THREE.FloatType).loadAsync('./vendor/studio_small_09_1k.hdr');
   hdr.mapping = THREE.EquirectangularReflectionMapping;
+  addLightTent(hdr, setup.tent);
   scene.environment = hdr;
   scene.environmentIntensity = setup.envIntensity;
   scene.environmentRotation = new THREE.Euler(0, setup.envRotation, 0);
 
-  const camera = new PhysicalCamera(26, 1, 0.1, 20000);
-  const fit = sphere.radius / Math.sin((26 * Math.PI) / 360);
+  const pose = cameraPose(setup, sphere);
+  const camera = new PhysicalCamera(pose.fov, 1, 0.1, 20000);
   camera.up.copy(setup.up);
-  camera.position.copy(sphere.center).addScaledVector(setup.viewDir, fit * setup.zoom);
+  camera.position.copy(pose.position);
   camera.lookAt(sphere.center);
   camera.focusDistance = camera.position.distanceTo(sphere.center);
   // The path tracer reads bokehSize in millimetres of a metre-based scene (it scales by 1e-3);
@@ -163,10 +163,15 @@ async function main() {
   camera.bokehSize = setup.aperture > 0 ? setup.aperture * 1000 : 0;
   camera.updateProjectionMatrix();
 
-  const key = new THREE.DirectionalLight(0xffffff, setup.keyLight);
-  key.position.copy(sphere.center).addScaledVector(setup.keyFrom, sphere.radius * 6);
-  key.target.position.copy(sphere.center);
-  if (setup.keyLight > 0) scene.add(key, key.target);
+  // The key light is a soft box: a square as wide as a third of its distance, so shadows have soft
+  // edges. `keyLight` is the light it puts on the piece, whatever the distance.
+  if (setup.keyLight > 0) {
+    const away = sphere.radius * 12, side = away * 0.35;
+    const key = new THREE.RectAreaLight(0xffffff, (setup.keyLight * away ** 2) / side ** 2, side, side);
+    key.position.copy(sphere.center).addScaledVector(setup.keyFrom, away);
+    key.lookAt(sphere.center);
+    scene.add(key);
+  }
 
   const photoTextures = new Set(Object.values(photos));
   const faces = forPathTracing(built.root, photoTextures);
@@ -190,9 +195,20 @@ async function main() {
     await frame();
   }
   reached = Math.floor(pt.samples);
+  const { width, height } = renderer.domElement;
+  const copy = () => {
+    const c = document.createElement('canvas');
+    c.width = width; c.height = height;
+    const g = c.getContext('2d', { willReadFrequently: true });
+    g.drawImage(renderer.domElement, 0, 0);
+    return { c, g, image: g.getImageData(0, 0, width, height) };
+  };
+  const traced = copy();
   overlayPhotoFaces(renderer, scene, camera, faces);
   renderer.getContext().finish();
-  const blob = await new Promise((r) => renderer.domElement.toBlob(r, 'image/png'));
+  const final = copy();
+  if (healSpecks(traced.image.data, final.image.data, width, height)) final.g.putImageData(final.image, 0, 0);
+  const blob = await new Promise((r) => final.c.toBlob(r, 'image/png'));
   console.log(`showcase ${sceneName}: ${reached} samples in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
   await post('/api/showcase/result', blob, 'image/png');
   status('done');

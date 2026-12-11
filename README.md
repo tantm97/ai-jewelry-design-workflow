@@ -31,7 +31,7 @@ Just talk to Claude:
 
 > Design an elegant pendant inspired by lotus flowers, apple-green jadeite in 18K yellow gold.
 
-> Here is my jadeite cabochon (drag the photo file into the terminal). What could I make with it?
+> Here is my jadeite cabochon (paste or drag in the photo). What could I make with it?
 
 > Use this cabochon to design six 18K gold rings: minimalist, vintage and luxury.
 
@@ -52,10 +52,15 @@ spacer beads.
 **Showcase images.** For the designs you pick, Claude can make path-traced product photos on your
 machine: studio, blue or warm bokeh, suede surface, or on a wrist (bracelets). About 2 minutes per
 image at 1200 px on an Apple M1 Pro; they appear in the gallery and in the export. Your stone's face
-keeps the photo's own pixels.
+keeps the photo's own pixels. Ask in the chat, or open a design in the gallery, pick scenes under
+**Product photos** (up to 8 images at a time), press **Send to Claude** and type anything in Claude Code.
+The gallery shows which images are waiting, being rendered, done or failed, and adds them as they finish.
 
-Tips for stone photos: plain, evenly lit background; the whole stone in frame with some margin;
-straight from the front; give its size (for example "22 x 17 x 7 mm") if you know it.
+**Stone photos.** Everyday photos work: a stone in your hand, or one of several on paper. Claude points
+at the stone, `jdw` finds its exact edge in the photo, and Claude checks the outline before using it.
+When stones touch each other the edge between them is often unclear; Claude says so and may ask for a
+photo with the stone apart. The best results still come from a plain, evenly lit background, the whole
+stone in frame, straight from the front. Give its size (for example "22 x 17 x 7 mm") if you know it.
 
 ## What it is not
 

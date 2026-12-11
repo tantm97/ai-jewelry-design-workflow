@@ -6,12 +6,19 @@ use crate::error::{fail, JdwError, Result};
 use crate::fsx;
 use crate::ids;
 use crate::project;
+use crate::showcase;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub const MAX_BODY: usize = 256 * 1024;
 const HOOK_LIMIT: usize = 9000;
+/// Most product photos one submission may ask for (1 to 2 minutes of rendering each).
+pub const MAX_PHOTOS: usize = 8;
+/// The server has several workers: one submission is checked and saved at a time.
+static SUBMITTING: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +31,9 @@ pub struct Item {
     pub decision: Option<String>,
     #[serde(default)]
     pub comment: String,
+    /// Scenes the user wants a product photo in. A request, never a selection or an approval.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub showcase: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +66,7 @@ pub fn submit(dir: &Path, body: &[u8]) -> Result<Saved> {
         return fail("feedback is too large");
     }
     let sub: Submission = serde_json::from_slice(body)?;
+    let _one_at_a_time = SUBMITTING.lock();
     let round = project::load_round(dir, sub.round)?;
     if sub.items.len() > 400 || sub.note.chars().count() > 5000 {
         return fail("too many items or the note is too long");
@@ -80,6 +91,7 @@ pub fn submit(dir: &Path, body: &[u8]) -> Result<Saved> {
             Some(other) => return fail(format!("unknown decision {other:?}")),
         }
     }
+    check_photos(dir, &sub)?;
     let fdir = folder(dir, sub.round);
     let seq = std::fs::read_dir(&fdir)
         .map(|rd| {
@@ -123,24 +135,140 @@ pub fn submit(dir: &Path, body: &[u8]) -> Result<Saved> {
     Ok(saved)
 }
 
+/// Checks the product photos a submission asks for.
+fn check_photos(dir: &Path, sub: &Submission) -> Result<()> {
+    let total: usize = sub.items.iter().map(|i| i.showcase.len()).sum();
+    if total == 0 {
+        return Ok(());
+    }
+    if total > MAX_PHOTOS {
+        return fail(format!(
+            "{total} product photos asked for; the limit is {MAX_PHOTOS} at a time"
+        ));
+    }
+    let status = photo_status(dir, sub.round);
+    let mut asked = std::collections::BTreeSet::new();
+    for it in sub.items.iter().filter(|i| !i.showcase.is_empty()) {
+        let concept = crate::concepts::load(dir, &it.id)?;
+        let layout = concept["model"]["layout"].as_str().unwrap_or("");
+        showcase::check_scenes(layout, &it.showcase)?;
+        for scene in &it.showcase {
+            if !asked.insert((&it.id, scene)) {
+                return fail(format!("{} in {scene} is asked for twice", it.id));
+            }
+            let busy = status
+                .get(&it.id)
+                .into_iter()
+                .flatten()
+                .any(|s| s["scene"] == *scene && s["busy"] == true);
+            if busy {
+                return fail(format!("{} in {scene} is already on its way", it.id));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The readable feedback of a round, oldest first, with its file.
+fn saved(dir: &Path, round: u32) -> Vec<(PathBuf, Saved)> {
+    let Ok(rd) = std::fs::read_dir(folder(dir, round)) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .filter_map(|f| match fsx::read_json::<Saved>(&f) {
+            Ok(s) => Some((f, s)),
+            Err(e) => {
+                eprintln!("jdw: skipped {}: {e}", f.display());
+                None
+            }
+        })
+        .collect()
+}
+
 /// Feedback not yet delivered to Claude, oldest first, with its file.
 pub fn pending(dir: &Path) -> Vec<(PathBuf, Saved)> {
+    project::rounds(dir)
+        .iter()
+        .flat_map(|r| saved(dir, r.n))
+        .filter(|(_, s)| !s.delivered)
+        .collect()
+}
+
+/// Status of the product photos of a round, per concept: those the user asked for, and any being
+/// rendered now. `state` is waiting, rendering, done or failed; `busy` means asking again is refused.
+pub fn photo_status(dir: &Path, round: u32) -> BTreeMap<String, Vec<Value>> {
+    let Ok(r) = project::load_round(dir, round) else {
+        return BTreeMap::new();
+    };
+    // The newest request per concept and scene: when it was sent and whether Claude has it.
+    let mut requests: BTreeMap<(String, String), (String, bool)> = BTreeMap::new();
+    for (_, s) in saved(dir, round) {
+        for it in s.items {
+            for scene in it.showcase {
+                requests.insert((it.id.clone(), scene), (s.sent.clone(), s.delivered));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    for id in r.concepts {
+        let list: Vec<Value> = showcase::SCENES
+            .iter()
+            .filter_map(|scene| {
+                let request = requests.get(&(id.clone(), scene.to_string()));
+                one_photo(scene, request, showcase::record(dir, &id, scene))
+            })
+            .collect();
+        if !list.is_empty() {
+            out.insert(id, list);
+        }
+    }
+    out
+}
+
+fn one_photo(
+    scene: &str,
+    request: Option<&(String, bool)>,
+    record: Option<showcase::Record>,
+) -> Option<Value> {
+    if let Some(r) = record.as_ref().filter(|r| r.live()) {
+        let state = if r.state == "running" {
+            "rendering"
+        } else {
+            "waiting"
+        };
+        return Some(json!({ "scene": scene, "state": state, "delivered": true, "busy": true }));
+    }
+    let (sent, delivered) = request?;
+    // Only a command started after the request answers it.
+    Some(match record.filter(|r| r.created >= *sent) {
+        Some(r) if r.state == "done" => {
+            json!({ "scene": scene, "state": "done", "file": r.file, "busy": false })
+        }
+        Some(r) if r.state == "failed" => {
+            json!({ "scene": scene, "state": "failed", "error": r.error, "busy": false })
+        }
+        Some(_) => json!({ "scene": scene, "state": "failed", "interrupted": true, "busy": false }),
+        None => {
+            json!({ "scene": scene, "state": "waiting", "delivered": delivered, "busy": !delivered })
+        }
+    })
+}
+
+/// Product photos the user asked for that are not done, for `jdw feedback`.
+pub fn open_photos(dir: &Path) -> Vec<Value> {
     let mut out = Vec::new();
     for r in project::rounds(dir) {
-        let Ok(rd) = std::fs::read_dir(folder(dir, r.n)) else {
-            continue;
-        };
-        let mut files: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "json"))
-            .collect();
-        files.sort();
-        for f in files {
-            match fsx::read_json::<Saved>(&f) {
-                Ok(s) if !s.delivered => out.push((f, s)),
-                Ok(_) => {}
-                Err(e) => eprintln!("jdw: skipped {}: {e}", f.display()),
+        for (id, list) in photo_status(dir, r.n) {
+            for mut s in list.into_iter().filter(|s| s["state"] != "done") {
+                s["concept"] = json!(id);
+                out.push(s);
             }
         }
     }
@@ -178,13 +306,82 @@ pub fn summarize(project_id: &str, s: &Saved) -> String {
     if !rej.is_empty() {
         lines.push(format!("- Rejected: {}", rej.join(", ")));
     }
+    // First, so that shortening a long text never drops them. The file may have been edited: only
+    // known scenes and valid ids go into a command.
+    let mut commands = Vec::new();
+    for i in &s.items {
+        let scenes: Vec<&str> = showcase::SCENES
+            .into_iter()
+            .filter(|k| i.showcase.iter().any(|x| x == k))
+            .collect();
+        if scenes.is_empty() || ids::parse_concept_id(&i.id).is_none() {
+            continue;
+        }
+        lines.push(format!(
+            "- Product photos asked for: {} in {}",
+            i.id,
+            scenes.join(", ")
+        ));
+        commands.push(format!(
+            "  jdw showcase {project_id} --concept {} --scene {}",
+            i.id,
+            scenes.join(" --scene ")
+        ));
+    }
+    if !commands.is_empty() {
+        lines.push(
+            "  A photo request is not a selection or an approval. Run in the background, one after the other:"
+                .to_string(),
+        );
+        lines.extend(commands);
+    }
     for i in s.items.iter().filter(|i| !i.comment.trim().is_empty()) {
-        lines.push(format!("- {}: {:?}", i.id, i.comment.trim()));
+        lines.push(format!("- {}: {}", i.id, quote(&i.comment)));
     }
     if !s.note.trim().is_empty() {
-        lines.push(format!("- Note: {:?}", s.note.trim()));
+        lines.push(format!("- Note: {}", quote(&s.note)));
     }
     lines.join("\n")
+}
+
+/// The text on one line in quotes. JSON quoting, because Rust's escapes the combining accents of
+/// decomposed Vietnamese text.
+fn quote(text: &str) -> String {
+    json!(text.trim()).to_string()
+}
+
+/// The text cut to at most `limit` bytes, pointing to the file that holds all of it.
+fn shorten(text: String, limit: usize, file: &Path) -> String {
+    if text.len() <= limit {
+        return text;
+    }
+    let tail = format!(
+        "\n... (shortened; the full feedback is in {})",
+        file.display()
+    );
+    let mut end = limit.saturating_sub(tail.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{tail}", &text[..end])
+}
+
+/// The pending feedback of all projects that fits one message, with the files it came from.
+fn collect(root: &Path, projects: &[project::Project]) -> (Vec<String>, Vec<(PathBuf, Saved)>) {
+    let (mut blocks, mut files) = (Vec::new(), Vec::new());
+    let mut used = 0;
+    for p in projects {
+        for (path, saved) in pending(&root.join(&p.id)) {
+            let text = shorten(summarize(&p.id, &saved), HOOK_LIMIT, &path);
+            if used + text.len() > HOOK_LIMIT {
+                return (blocks, files); // the rest goes with the next message
+            }
+            used += text.len();
+            blocks.push(text);
+            files.push((path, saved));
+        }
+    }
+    (blocks, files)
 }
 
 /// The UserPromptSubmit hook: prints pending feedback once, then marks it delivered.
@@ -204,25 +401,15 @@ pub fn hook_prompt_submit(stdin: &str) {
     let Ok(projects) = project::list(&root) else {
         return;
     };
-    let mut blocks = Vec::new();
-    let mut used = 0;
-    for p in projects {
-        let dir = root.join(&p.id);
-        for (path, saved) in pending(&dir) {
-            let text = summarize(&p.id, &saved);
-            if used + text.len() > HOOK_LIMIT {
-                break;
-            }
-            used += text.len();
-            blocks.push(text);
-            if let Err(e) = mark_delivered(&path, &saved) {
-                eprintln!("jdw: {e}");
-            }
+    let (blocks, files) = collect(&root, &projects);
+    for (path, saved) in &files {
+        if let Err(e) = mark_delivered(path, saved) {
+            eprintln!("jdw: {e}");
         }
     }
     if !blocks.is_empty() {
         println!(
-            "[jewelry-design] The user sent feedback from the design gallery. Act on it (approvals are final; refine into new concepts):\n{}",
+            "[jewelry-design] The user sent feedback from the design gallery. Act on it (approvals are final; comments, selections and notes are refined into new concepts; a photo request alone starts no new round):\n{}",
             blocks.join("\n\n")
         );
     }
@@ -258,6 +445,146 @@ mod tests {
         assert!(text.contains("thinner bail") && text.contains("Approved (final): R1-02"));
         mark_delivered(&p[0].0, &p[0].1).unwrap();
         assert!(pending(&dir).is_empty());
+    }
+
+    fn setup_with_layouts(name: &str) -> PathBuf {
+        let dir = setup(name);
+        for (id, layout) in [("R1-01", "bracelet"), ("R1-02", "pendant")] {
+            let c = json!({ "id": id, "model": { "layout": layout, "parts": [] } });
+            fsx::write_json(&ids::concept_path(&dir, id).unwrap(), &c).unwrap();
+        }
+        dir
+    }
+
+    fn write_record(dir: &Path, state: &str, created: &str, beat: u64) {
+        let rec = json!({ "concept": "R1-02", "scene": "studio", "state": state,
+            "created": created, "beat": beat, "file": "R1-02-studio.png" });
+        let path = dir.join("rounds/1/showcase/status/R1-02-studio.json");
+        fsx::write_json(&path, &rec).unwrap();
+    }
+
+    fn unix_now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    #[test]
+    fn a_photo_request_is_only_a_request() {
+        let dir = setup_with_layouts("photos");
+        submit(
+            &dir,
+            br#"{"round":1,"items":[{"id":"R1-02","showcase":["suede","studio"]}]}"#,
+        )
+        .unwrap();
+        assert!(project::decisions(&dir).is_empty());
+        let p = pending(&dir);
+        assert!(!p[0].1.items[0].selected && p[0].1.items[0].decision.is_none());
+        let text = summarize("f", &p[0].1);
+        assert!(text.contains("Product photos asked for: R1-02 in studio, suede"));
+        assert!(text.contains("jdw showcase f --concept R1-02 --scene studio --scene suede"));
+        assert!(!text.contains("Selected") && !text.contains("Approved"));
+    }
+
+    #[test]
+    fn refuses_bad_photo_requests() {
+        let dir = setup_with_layouts("photos-bad");
+        let refused = |items: &str, why: &str| {
+            let body = format!(r#"{{"round":1,"items":[{items}]}}"#);
+            let e = submit(&dir, body.as_bytes()).unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+        };
+        refused(r#"{"id":"R1-02","showcase":["beach"]}"#, "beach");
+        refused(r#"{"id":"R1-02","showcase":["../x"]}"#, "unknown scene");
+        refused(r#"{"id":"R1-02","showcase":["wrist"]}"#, "bracelets");
+        refused(r#"{"id":"R1-02","showcase":["studio","studio"]}"#, "twice");
+        refused(
+            r#"{"id":"R1-02","showcase":["studio"]},{"id":"R1-02","showcase":["studio"]}"#,
+            "twice",
+        );
+        refused(r#"{"id":"R9-01","showcase":["studio"]}"#, "not a concept");
+        refused(
+            r#"{"id":"R1-01","showcase":["studio","bokeh-blue","bokeh-warm","suede","wrist"]},{"id":"R1-02","showcase":["studio","bokeh-blue","bokeh-warm","suede"]}"#,
+            "limit is 8",
+        );
+        // An approval in a refused body is not recorded either.
+        refused(
+            r#"{"id":"R1-02","decision":"approve","showcase":["beach"]}"#,
+            "beach",
+        );
+        assert!(project::decisions(&dir).is_empty());
+        assert!(pending(&dir).is_empty());
+    }
+
+    #[test]
+    fn photo_status_comes_from_disk() {
+        let dir = setup_with_layouts("photo-status");
+        let body = br#"{"round":1,"items":[{"id":"R1-02","showcase":["studio"]}]}"#;
+        let state = || photo_status(&dir, 1)["R1-02"][0].clone();
+        // An image from before the request does not answer it.
+        write_record(&dir, "done", "2020-01-01T00:00:00Z", 0);
+        assert!(photo_status(&dir, 1).is_empty());
+        submit(&dir, body).unwrap();
+        assert_eq!(state()["state"], "waiting");
+        assert_eq!(state()["delivered"], false);
+        assert!(submit(&dir, body).is_err());
+        let (path, saved) = pending(&dir).remove(0);
+        mark_delivered(&path, &saved).unwrap();
+        assert_eq!(state()["busy"], false);
+        assert_eq!(open_photos(&dir).len(), 1);
+        let later = "2999-01-01T00:00:00Z";
+        write_record(&dir, "running", later, unix_now());
+        assert_eq!(state()["state"], "rendering");
+        assert!(submit(&dir, body).is_err());
+        // The process died: no sign of life for a while.
+        write_record(&dir, "running", later, unix_now() - 60);
+        assert_eq!(state()["state"], "failed");
+        assert_eq!(state()["interrupted"], true);
+        write_record(&dir, "done", later, 0);
+        assert_eq!(state()["state"], "done");
+        assert_eq!(state()["file"], "R1-02-studio.png");
+        assert!(open_photos(&dir).is_empty());
+        submit(&dir, body).unwrap();
+    }
+
+    #[test]
+    fn feedback_of_0_2_0_loads() {
+        let dir = setup("feedback-old");
+        let old = br#"{"round":1,"seq":1,"sent":"2026-11-24T18:45:01Z","delivered":false,
+            "items":[{"id":"R1-01","selected":true,"decision":null,"comment":"thinner"}],"note":""}"#;
+        fsx::write_atomic(&folder(&dir, 1).join("0001.json"), old).unwrap();
+        let p = pending(&dir);
+        assert!(summarize("f", &p[0].1).contains("thinner"));
+        // Feedback without photos is written in the old shape.
+        mark_delivered(&p[0].0, &p[0].1).unwrap();
+        assert!(!fsx::read_string(&p[0].0).unwrap().contains("showcase"));
+    }
+
+    #[test]
+    fn long_feedback_is_shortened_not_held_back() {
+        let dir = setup("feedback-long");
+        let note = "ngọc ".repeat(1000);
+        let body = json!({ "round": 1, "note": note }).to_string();
+        submit(&dir, body.as_bytes()).unwrap();
+        submit(&dir, br#"{"round":1,"note":"second"}"#).unwrap();
+        // Make the first one longer than a message: many comments.
+        let (path, mut first) = pending(&dir).remove(0);
+        first.note = note.repeat(3);
+        fsx::write_json(&path, &first).unwrap();
+        let root = dir.parent().unwrap().to_path_buf();
+        let projects = project::list(&root).unwrap();
+        let (blocks, files) = collect(&root, &projects);
+        assert_eq!(files.len(), 1);
+        assert!(blocks[0].len() <= HOOK_LIMIT && blocks[0].contains("0001.json"));
+        mark_delivered(&files[0].0, &files[0].1).unwrap();
+        assert!(collect(&root, &projects).0[0].contains("second"));
+    }
+
+    #[test]
+    fn accents_are_not_escaped() {
+        // "ngọc" with a combining dot below, as some systems paste it.
+        assert_eq!(quote("ngo\u{323}c \"a\""), "\"ngo\u{323}c \\\"a\\\"\"");
     }
 
     #[test]

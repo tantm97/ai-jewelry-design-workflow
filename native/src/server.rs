@@ -300,6 +300,9 @@ fn handle(mut req: Request, ctx: &Ctx, port: u16) {
             Err(e) => json_response(req, 500, &json!({ "error": e.to_string() })),
         };
     }
+    if path == "/api/showcase" {
+        return json_response(req, 200, &showcase_status(&ctx.dir));
+    }
     if let Some(id) = path.strip_prefix("/api/concept/") {
         let r = concepts::load(&ctx.dir, id)
             .and_then(|c| Ok(json!({ "concept": c, "sources": sources::render_info(&ctx.dir)? })));
@@ -392,12 +395,16 @@ pub fn summary(ctx: &Ctx) -> Result<Value> {
     let decisions = project::decisions(&ctx.dir);
     let mut rounds = Vec::new();
     for r in project::rounds(&ctx.dir) {
+        let photos = feedback::photo_status(&ctx.dir, r.n);
         let mut cs = Vec::new();
         for id in &r.concepts {
             let Ok(mut c) = concepts::load(&ctx.dir, id) else {
                 continue;
             };
+            let layout = c["model"]["layout"].as_str().unwrap_or("").to_string();
             if let Some(o) = c.as_object_mut() {
+                o.insert("scenes".into(), json!(crate::showcase::scenes_for(&layout)));
+                o.insert("photos".into(), json!(photos.get(id)));
                 o.remove("model");
                 o.insert("renders".into(), json!(rendered_views(&ctx.dir, id)));
                 o.insert(
@@ -427,7 +434,24 @@ pub fn summary(ctx: &Ctx) -> Result<Value> {
         "rounds": rounds,
         "sources": srcs,
         "pending_feedback": feedback::pending(&ctx.dir).len(),
+        "max_photos": feedback::MAX_PHOTOS,
     }))
+}
+
+/// Product photos per concept: the images present and the status of the requested ones. The open
+/// gallery asks for this every few seconds.
+fn showcase_status(dir: &std::path::Path) -> Value {
+    let mut out = serde_json::Map::new();
+    for r in project::rounds(dir) {
+        let photos = feedback::photo_status(dir, r.n);
+        for id in &r.concepts {
+            out.insert(
+                id.clone(),
+                json!({ "showcase": crate::showcase::files_of(dir, id), "photos": photos.get(id) }),
+            );
+        }
+    }
+    json!({ "concepts": out })
 }
 
 #[cfg(test)]
@@ -436,10 +460,14 @@ mod tests {
 
     /// Raw HTTP POST to the loopback server; returns the status code.
     fn post(port: u16, path: &str, body: &[u8]) -> u16 {
+        post_from(port, &format!("http://127.0.0.1:{port}"), path, body)
+    }
+
+    fn post_from(port: u16, origin: &str, path: &str, body: &[u8]) -> u16 {
         use std::io::Write;
         let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         let head = format!(
-            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         s.write_all(head.as_bytes()).unwrap();
@@ -518,6 +546,57 @@ mod tests {
         assert!(matches!(slots["ok"].result, Some(Ok(_))));
         assert_eq!(slots["ok"].samples, Some(256));
         drop(slots);
+        running.stop();
+    }
+
+    #[test]
+    fn photo_requests_over_http() {
+        use crate::fsx;
+        let root = project::tests::temp_root("http-photos");
+        let (dir, _) = project::create(&root, "H", "en", None).unwrap();
+        let mut r = project::new_round(&dir, "", None).unwrap();
+        let c = json!({ "id": "R1-01", "model": { "layout": "pendant", "parts": [] } });
+        fsx::write_json(&ids::concept_path(&dir, "R1-01").unwrap(), &c).unwrap();
+        r.concepts.push("R1-01".into());
+        project::save_round(&dir, &r).unwrap();
+        let events = fsx::read_string(&dir.join("events.jsonl")).unwrap();
+        let ctx = Arc::new(Ctx {
+            dir: dir.clone(),
+            project_id: "h".into(),
+            drafts: Vec::new(),
+            reports: Mutex::new(HashMap::new()),
+            showcase: Mutex::new(HashMap::new()),
+        });
+        let running = start(ctx, 0).unwrap();
+        let port = running.port;
+        let body = |id: &str, scene: &str| {
+            format!(r#"{{"round":1,"items":[{{"id":"{id}","showcase":["{scene}"]}}]}}"#)
+        };
+        let good = body("R1-01", "studio");
+        for (want, origin, b) in [
+            (403, "http://evil.com", good.clone()),
+            (403, "null", good.clone()),
+            (400, "", body("R1-01", "beach")),
+            (400, "", body("R1-01", "wrist")),
+            (400, "", body("R7-01", "studio")),
+        ] {
+            let own = format!("http://127.0.0.1:{port}");
+            let origin = if origin.is_empty() { &own } else { origin };
+            assert_eq!(
+                post_from(port, origin, "/api/feedback", b.as_bytes()),
+                want,
+                "{b}"
+            );
+        }
+        assert!(!dir.join("rounds/1/feedback").exists());
+        assert_eq!(fsx::read_string(&dir.join("events.jsonl")).unwrap(), events);
+        assert_eq!(post(port, "/api/feedback", good.as_bytes()), 200);
+        assert_eq!(
+            showcase_status(&dir)["concepts"]["R1-01"]["photos"][0]["state"],
+            "waiting"
+        );
+        // Asked again before Claude has it: refused.
+        assert_eq!(post(port, "/api/feedback", good.as_bytes()), 400);
         running.stop();
     }
 

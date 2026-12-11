@@ -62,7 +62,8 @@ Required: name, category, style, rationale, complexity, model. Card texts use th
   are shown on the front; size defaults to the measured size (`--size`) or the photo's aspect.
   Shape defaults to `photo` (the photo's outline). A **photo donut** (`"type": "donut", "material":
   {"photo": "S1"}`) takes `outer` from the size and `inner` from the hole the cut-out found; its face
-  shows the photo, its sides the stone's average colour.
+  shows the photo. On every photo stone the rim, sides and back are reconstructed in the colours of the
+  photo's edge; leave `shape` out, because a shape unlike the photographed stone has corners without photo.
 - Custom colour: `{"color": "#7a1f2b", "kind": "enamel"}` (or `"kind": "metal"`).
 - Cords: `cord-red`, `cord-black`, `cord-brown`, `cord-gold`, `cord-green`, `cord-white` (via the
   `cord` part's `color`).

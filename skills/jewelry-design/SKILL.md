@@ -38,7 +38,7 @@ spec in a session.
 | Step | Command |
 |---|---|
 | Projects | `jdw project list` · `jdw project new "<title>" --language en\|vi` · `jdw project show <p>` · `jdw project language <p> vi` |
-| Images | `jdw source add <p> <file> --role stone\|structure\|style\|material\|element\|design [--size 20x15x7] [--note "..."]` |
+| Images | `jdw source add <p> <file> --role stone\|structure\|style\|material\|element\|design [--size 20x15x7] [--note "..."]`; a stone that is not alone on a plain background: `--stone cx,cy,rx,ry[,deg] [--hole cx,cy,rx,ry]`, with `--check` first |
 | Round | `jdw round new <p> --request "<what the user asked>" [--from <round>]` |
 | Draft check | `jdw preview <p> <draft.json>... [--view front]` → PNGs in `<p>/drafts/previews/` |
 | Add concepts | `jdw concept add <p> --round <n> <draft.json>...` (all or nothing; ids R<n>-01…) |
@@ -62,16 +62,29 @@ Projects live in `./jewelry-projects/` of the folder Claude Code runs in.
 
 ### 2. Intake
 
-- Images: Claude Code shows pasted images to you but `jdw` needs a **file path**. Ask the user to
-  drag the image file into the terminal (that inserts its path) or type the path.
+- Images: `jdw` needs a **file path**. When Claude Code gives you the path of a pasted image, use that
+  file. Only when there is none, ask the user to drag the image file into the terminal (that inserts
+  its path) or type the path.
 - Decide each image's role: `stone` (the user's own material), `structure` (a jewelry piece whose
   construction to follow), `style`, `material`, `element` (a motif to borrow), `design` (an earlier
   design). **If a role is unclear, ask** before planning.
 - `jdw source add` each image. For a stone, open the `cutout_file` it prints and check the
   outline. A donut or bi photo reports its `hole` (diameter in mm when `--size` is given): the hole
-  stays open in the cut-out and a `donut` part with `{"photo": "S1"}` takes its sizes from it. Confidence under 0.6, or a cut-out that misses part of the stone: ask for a photo on a
-  plain, evenly lit background, stone fully in frame. Ask for dimensions if they matter and are
-  unknown (size changes proportions); otherwise assume and say so.
+  stays open in the cut-out and a `donut` part with `{"photo": "S1"}` takes its sizes from it. Ask for
+  dimensions if they matter and are unknown (size changes proportions); otherwise assume and say so.
+- **Everyday photos** (a stone in a hand, on creased paper, among others) and any cut-out with
+  confidence under 0.8, a pale rim, or part of the stone missing: point at the stone yourself.
+  1. Estimate an ellipse around the one stone: centre, half width, half height, as fractions of the
+     photo's width and height, plus its clockwise tilt in degrees if it leans; the same for a hole.
+  2. `jdw source add <p> <file> --role stone --stone 0.7,0.3,0.12,0.16 --hole 0.7,0.3,0.03,0.04 --check`
+     and open the `overlay` it prints: the red line must sit on the stone's edge. The edge is found in
+     the photo, so a hint off by a tenth of the radius is fine.
+  3. Off the edge or confidence under 0.8: correct the hint, at most twice. A good line: run it again
+     without `--check`.
+  4. Still wrong after three hints (usually stones that touch): say what failed and ask for a photo with
+     that stone apart from the others. Never switch to a preset stone on your own.
+- Several stones in one photo: ask which one when the request does not say. Each hint on the same photo
+  makes its own source (S1, S2…).
 - Describe what you see in the stone (shape, colour distribution, texture, translucency, marks,
   existing holes) in plain words, without grading claims.
 
@@ -127,7 +140,7 @@ spreads the other axes (metal, cord colour, band, beads, knots, proportion).
 
 - Start it once per session in the background: `jdw gallery <p> --open` (Bash
   `run_in_background`). It shows every round, lets the user open a design, rotate it in 3D,
-  compare 2–4, select, approve, reject, comment, and send.
+  compare 2–4, select, approve, reject, comment, ask for product photos (scenes per design), and send.
 - Tell the user, in their language: review in the gallery, press **Send to Claude**, then type
   anything here (for example "done"). Feedback is added to your context automatically.
 - Also present the round in chat: a compact table (id, name, category, one-line idea) so the user
@@ -140,19 +153,26 @@ the user praised; change only what they asked; fusion names every parent and whi
 from which; a new round per iteration with `--from`; diversity still applies within the new
 constraints; going back to an earlier round means branching from its concepts.
 
+**Product photos asked for in the gallery** ("Product photos asked for: R1-02 in studio"): the request
+is not a selection or an approval. Run exactly the `jdw showcase` commands given, in one background
+Bash command, one after the other (about 2 minutes per image; say so). The open gallery shows each image
+as waiting, being rendered, done or failed, and the images appear there by themselves. Photos alone start
+no new round. Details: [references/refinement.md](references/refinement.md) §Product photo requests.
+
 Extra views for selected designs: `jdw render <p> --concept <id> --view front --view side --view back`
 and say they are reconstructed views of the same geometry.
 
 ### Showcase images
 
-When the user selects or approves designs, or asks for demo/product images, offer showcase images:
+When the user selects or approves designs, or asks for demo/product images, offer showcase images
+(they can also ask for them in the gallery, on the open design):
 path-traced product photos of the same geometry in a scene: `studio` (light sweep), `bokeh-blue` or
 `bokeh-warm` (piece in focus, soft lights behind), `suede` (standing on a suede surface), `wrist`
 (bracelets and bangles only, on a wrist form). Pick scenes that suit the piece, run `jdw showcase` in
 the background (about 2 minutes per image at 1200 px, 256 samples; say so), then have the
 `jewelry-design:visual-reviewer` check them and give the user the files (they also appear in the
-gallery). A photo stone's face keeps the photo's own pixels; its sides, back and the light around it are
-reconstructed: say so. Images are never overwritten.
+gallery). A photo stone's face keeps the photo's own pixels; its rim, sides, back and the light around it
+are reconstructed: say so. Images are never overwritten.
 
 ### 8. Delivery
 

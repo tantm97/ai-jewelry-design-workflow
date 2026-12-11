@@ -15,6 +15,7 @@ static FILES: &[(&str, &[u8])] = embed!(
     "renderer/showcase.html",
     "renderer/showcase.js",
     "renderer/scenes.js",
+    "renderer/specks.js",
     "renderer/vendor/three-gpu-pathtracer.module.js",
     "renderer/vendor/three-mesh-bvh.module.js",
     "renderer/vendor/Pass.js",
@@ -66,5 +67,24 @@ pub fn content_type(path: &str) -> &'static str {
         "webp" => "image/webp",
         "hdr" => "image/vnd.radiance",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A script that is missing from the list is a page that never loads, noticed only at the deadline.
+    #[test]
+    fn every_browser_script_is_embedded() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for dir in ["renderer", "gallery"] {
+            for entry in std::fs::read_dir(root.join(dir)).unwrap() {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                if name.ends_with(".js") {
+                    assert!(exists(&format!("{dir}/{name}")), "{dir}/{name}");
+                }
+            }
+        }
     }
 }

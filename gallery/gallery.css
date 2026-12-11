@@ -68,6 +68,7 @@ button, select, textarea { font: inherit; color: inherit; }
 .chip[aria-pressed="true"].sel { background: var(--gold); border-color: var(--gold); color: #fff; }
 .chip[aria-pressed="true"].ok { background: var(--jade-soft); border-color: var(--jade); color: var(--jade); font-weight: 600; }
 .chip[aria-pressed="true"].no { background: var(--red-soft); border-color: var(--red); color: var(--red); font-weight: 600; }
+.chip[aria-pressed="true"].photo { background: var(--ink); border-color: var(--ink); color: var(--paper); }
 .chip:disabled { opacity: 0.5; cursor: default; }
 .card textarea { width: 100%; border: 1px solid var(--line); border-radius: 8px; padding: 8px; resize: vertical; background: #fff; font-size: 14px; }
 .has-comment { font-size: 12px; color: var(--gold); }
@@ -80,12 +81,12 @@ button, select, textarea { font: inherit; color: inherit; }
 
 dialog.sheet { border: 0; border-radius: 18px; padding: 0; width: min(1180px, 96vw); max-height: 92vh; background: var(--card); color: var(--ink); box-shadow: 0 30px 80px rgba(30, 20, 5, 0.25); }
 dialog.sheet::backdrop { background: rgba(38, 34, 29, 0.55); }
-.sheet-inner { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(300px, 1fr); max-height: 92vh; }
+.sheet-inner { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(300px, 1fr); grid-template-rows: minmax(0, 1fr); max-height: 92vh; }
 .viewer { background: #efebe4; display: flex; flex-direction: column; min-height: 0; }
 .views { display: flex; gap: 6px; padding: 12px; flex-wrap: wrap; }
 .views button { border: 1px solid var(--line); background: var(--card); border-radius: 999px; padding: 4px 12px; font-size: 13px; cursor: pointer; }
 .views button[aria-selected="true"] { background: var(--ink); color: var(--paper); }
-.stage { flex: 1; min-height: 360px; display: grid; place-items: center; }
+.stage { flex: 1; min-height: 0; display: grid; place-items: center; }
 .stage img { max-width: 100%; max-height: 70vh; display: block; }
 .stage iframe { width: 100%; height: 70vh; border: 0; }
 .stone-compare { display: flex; gap: 10px; padding: 10px 12px 14px; overflow-x: auto; }
@@ -100,7 +101,19 @@ dialog.sheet::backdrop { background: rgba(38, 34, 29, 0.55); }
 .decide { display: flex; gap: 8px; flex-wrap: wrap; }
 .comment { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
 .comment textarea { border: 1px solid var(--line); border-radius: 8px; padding: 8px; color: var(--ink); }
+.photos { border-top: 1px solid var(--line); padding-top: 12px; display: flex; flex-direction: column; gap: 8px; }
+.photos h3 { font-size: 18px; }
+.photos p { margin: 0; font-size: 13px; color: var(--muted); }
+.photos .limit { color: var(--red); }
+.photos .limit:empty, .photo-status:empty { display: none; }
+.info .photo-status { margin: 0; padding: 0; list-style: none; font-size: 13px; display: grid; gap: 4px; overflow-wrap: anywhere; }
+.photo-rendering, .photo-line { color: var(--gold); }
+.photo-done { color: var(--jade); }
+.photo-failed { color: var(--red); }
+.photo-line { margin: 0; font-size: 12px; }
+.link { border: 0; background: none; padding: 0; text-decoration: underline; cursor: pointer; font-weight: 600; }
 .close { position: absolute; top: 12px; right: 14px; border: 0; background: transparent; font-size: 28px; line-height: 1; cursor: pointer; color: var(--muted); }
+.info .close { position: sticky; top: -14px; right: auto; align-self: flex-end; margin: -14px -12px -38px 0; z-index: 1; background: var(--card); border-radius: 50%; width: 38px; height: 38px; flex: none; }
 #lightbox img { display: block; max-width: 92vw; max-height: 88vh; }
 
 dialog.wide { width: min(1400px, 97vw); }
@@ -116,7 +129,8 @@ dialog.wide { width: min(1400px, 97vw); }
 .empty { grid-column: 1 / -1; text-align: center; color: var(--muted); padding: 60px 0; }
 
 @media (max-width: 860px) {
-  .sheet-inner { grid-template-columns: 1fr; overflow-y: auto; }
+  .sheet-inner { grid-template-columns: 1fr; grid-template-rows: none; overflow-y: auto; }
+  .info { overflow-y: visible; }
   .stage { min-height: 280px; }
   .send-side { width: 100%; justify-content: space-between; }
 }

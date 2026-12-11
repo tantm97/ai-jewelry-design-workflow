@@ -48,7 +48,7 @@ export function outline(shape, width, length, n = 128, photoOutline = null) {
       break;
     case 'photo': {
       if (!Array.isArray(photoOutline) || photoOutline.length < 8) return outline('oval', width, length, n);
-      const raw = photoOutline.map(([x, y]) => new THREE.Vector2(x * width, y * length));
+      const raw = smoothOutline(photoOutline).map(([x, y]) => new THREE.Vector2(x * width, y * length));
       if (THREE.ShapeUtils.isClockWise(raw)) raw.reverse();
       // Start at the point closest to +X so angles behave like the other shapes.
       let start = 0;
@@ -59,6 +59,27 @@ export function outline(shape, width, length, n = 128, photoOutline = null) {
       superellipse(2);
   }
   return pts;
+}
+
+/**
+ * Removes the pixel steps of a traced outline ([x, y] in stone-size units): Taubin smoothing (does not
+ * shrink), no point moved more than 0.6 % of the stone's size so that real corners stay.
+ */
+export function smoothOutline(points, limit = 0.006) {
+  const n = points.length;
+  let cur = points.map(([x, y]) => [x, y]);
+  for (let k = 0; k < 40; k++) {
+    const f = k % 2 ? -0.53 : 0.5;
+    cur = cur.map((p, i) => {
+      const a = cur[(i - 1 + n) % n], b = cur[(i + 1) % n];
+      return [0, 1].map((d) => p[d] + f * ((a[d] + b[d]) / 2 - p[d]));
+    });
+  }
+  return cur.map((p, i) => {
+    const dx = p[0] - points[i][0], dy = p[1] - points[i][1];
+    const s = Math.min(1, limit / (Math.hypot(dx, dy) || 1));
+    return [points[i][0] + dx * s, points[i][1] + dy * s];
+  });
 }
 
 /** Points spaced evenly along a closed polyline. */
@@ -179,6 +200,113 @@ export function domeGeometry(points, height, edge, rings = 28) {
   return g;
 }
 
+/**
+ * Surface through closed rings of the same length, listed from the top centre outwards and down (so it
+ * faces outwards). With `caps` ([top, back] points) it is a closed solid; without, the last ring joins
+ * the first (a wall round a stone). Normals are smooth over the whole.
+ */
+export function ringSurface(rings, caps = null) {
+  const n = rings[0].length, m = rings.length;
+  const verts = rings.flat().concat(caps ?? []);
+  const idx = [];
+  const band = (a, b) => {
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      idx.push(a * n + i, b * n + i, b * n + j, a * n + i, b * n + j, a * n + j);
+    }
+  };
+  if (caps) for (let i = 0; i < n; i++) idx.push(m * n, i, (i + 1) % n);
+  for (let k = 0; k + 1 < m; k++) band(k, k + 1);
+  if (caps) for (let i = 0; i < n; i++) idx.push(m * n + 1, (m - 1) * n + ((i + 1) % n), (m - 1) * n + i);
+  else band(m - 1, 0);
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(verts.flatMap((v) => [v.x, v.y, v.z]), 3));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
+}
+
+/** The part of a capped ringSurface between two rings (`from` -1: the top centre; `to` null: the back). */
+export function ringSlice(g, n, from, to) {
+  const at = (ring) => 3 * n + ring * 6 * n;
+  const part = new THREE.BufferGeometry();
+  for (const [name, attr] of Object.entries(g.attributes)) part.setAttribute(name, attr);
+  part.setIndex([...g.index.array.slice(from < 0 ? 0 : at(from), to === null ? undefined : at(to))]);
+  return part.toNonIndexed();
+}
+
+const lift = (points, z) => points.map((p) => new THREE.Vector3(p.x, p.y, z));
+
+/** Smallest distance from the centre to the outline's tangents: where a solid over it is steepest. */
+function inradius(points) {
+  const size = bounds2(points).getSize(new THREE.Vector2());
+  const least = Math.min(...points.map((p, i) => p.dot(normalAt(points, i))));
+  return Math.max(least, Math.min(size.x, size.y) * 0.25);
+}
+
+/**
+ * Rings of a domed stone: the dome of domeGeometry with a rounded lower edge. `face` is the last ring
+ * that turns towards the viewer enough to carry a photo (n·z >= 0.45 at its steepest point), `fade` the
+ * ring where the photo has faded out; `surface(z)` is the stone's outline at a height, `rimZ` the height
+ * of the `face` ring (how far a setting may reach up without covering the face).
+ */
+export function domeRings(points, height, edge) {
+  const scaled = (s) => points.map((p) => p.clone().multiplyScalar(s));
+  const q = (1.985 * inradius(points)) / height;
+  const sFace = Math.min(0.95, q / Math.hypot(1, q));
+  const sFade = sFace + (1 - sFace) * 0.85;
+  const phis = [];
+  const span = (a, b, n) => { for (let i = 1; i <= n; i++) phis.push(a + ((b - a) * i) / n); };
+  const [pFace, pFade] = [Math.acos(sFace), Math.acos(sFade)];
+  span(Math.PI / 2, pFace, 18);
+  const face = phis.length - 1;
+  span(pFace, pFade, 8);
+  const fade = phis.length - 1;
+  span(pFade, 0, 8);
+  const rings = phis.map((a) => lift(scaled(Math.cos(a)), height * Math.sin(a)));
+  for (let i = 1; i <= 6; i++) {
+    const a = (i / 6) * (Math.PI / 2);
+    rings.push(lift(offset(points, -edge * (1 - Math.cos(a))), -edge * Math.sin(a)));
+  }
+  const back = rings.length - 1;
+  rings.push(rings[back].map((v) => new THREE.Vector3(v.x * 0.5, v.y * 0.5, v.z)));
+  return {
+    rings, face, fade, back, rimZ: rings[face][0].z, caps: [new THREE.Vector3(0, 0, height), new THREE.Vector3(0, 0, -edge)],
+    surface: (z) => (z <= 0 ? points : scaled(Math.sqrt(Math.max(0, 1 - (z / height) ** 2)))),
+  };
+}
+
+/** Rings of a flat stone with quarter-round edges (radius `corner`) and a face domed by 2 %; see domeRings. */
+export function slabRings(points, thickness, corner) {
+  const dome = thickness * 0.02;
+  const c = Math.max(0.02, Math.min(corner, (thickness - dome) * 0.49, inradius(points) * 0.45));
+  const top = thickness - dome;
+  const inset = (a) => offset(points, -c * (1 - Math.sin(a)));
+  const flat = inset(0);
+  const rings = [];
+  for (let i = 1; i <= 10; i++) rings.push(lift(flat.map((p) => p.clone().multiplyScalar(i / 10)), thickness - dome * (i / 10) ** 2));
+  const arc = (a0, a1, n) => {
+    for (let i = 1; i <= n; i++) {
+      const a = a0 + ((a1 - a0) * i) / n;
+      rings.push(lift(inset(a), a <= Math.PI / 2 ? top - c + c * Math.cos(a) : c + c * Math.cos(a)));
+    }
+    return rings.length - 1;
+  };
+  const face = arc(0, Math.PI / 4, 5);
+  const fade = arc(Math.PI / 4, Math.PI * 0.47, 6);
+  arc(Math.PI * 0.47, Math.PI / 2, 2);
+  rings.push(lift(points, c));
+  const back = arc(Math.PI / 2, Math.PI, 8);
+  rings.push(lift(flat.map((p) => p.clone().multiplyScalar(0.5)), 0));
+  return {
+    rings, face, fade, back, rimZ: rings[face][0].z, caps: [new THREE.Vector3(0, 0, thickness), new THREE.Vector3(0, 0, 0)],
+    surface: (z) => {
+      const d = Math.min(c, Math.max(0, z - (top - c), c - z));
+      return offset(points, -(c - Math.sqrt(c * c - d * d)));
+    },
+  };
+}
+
 /** Faceted gem over an outline: table at z = crown, girdle at 0, culet at -pavilion. */
 export function facetedGeometry(points, crown, pavilion, facets = 16) {
   const ring = resample(points, facets, true);
@@ -241,7 +369,7 @@ export function bandGeometry(inner, profile, kind = 'comfort', steps = 160) {
     for (let j = 0; j < across; j++) {
       const a = k * across + j, b = k * across + ((j + 1) % across);
       const c = ((k + 1) % steps) * across + j, d = ((k + 1) % steps) * across + ((j + 1) % across);
-      idx.push(a, c, d, a, d, b);
+      idx.push(a, d, c, a, b, d); // facing outwards: a path tracer shows an inside-out band black
     }
   }
   const g = new THREE.BufferGeometry();

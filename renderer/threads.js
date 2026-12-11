@@ -62,24 +62,129 @@ export function barLoop(hole, deg, rc, t = 0) {
   return pts2.map(([rho, z]) => new THREE.Vector3(n.x * rho + side.x * t, n.y * rho + side.y * t, z));
 }
 
-/** Chain links along a path (cable, rope or box), as a group. */
-export function chainLinks(path, link, material, style = 'cable') {
+/** Evenly spaced points (about `step` apart) along a polyline; both ends are kept. */
+export function resample3(points, step) {
+  const at = [0];
+  for (let i = 1; i < points.length; i++) at.push(at[i - 1] + points[i].distanceTo(points[i - 1]));
+  const len = at[at.length - 1];
+  const n = Math.max(1, Math.round(len / step));
+  const out = [];
+  let k = 1;
+  for (let i = 0; i <= n; i++) {
+    const s = (len * i) / n;
+    while (k < points.length - 1 && at[k] < s) k++;
+    const span = at[k] - at[k - 1];
+    out.push(points[k - 1].clone().lerp(points[k], span > 0 ? Math.min(1, (s - at[k - 1]) / span) : 0));
+  }
+  return out;
+}
+
+/** Rounds the corners of a polyline: a moving average over `window` mm, both ends kept. */
+export function smoothPath(points, step, window) {
+  const p = resample3(points, step);
+  const w = Math.max(1, Math.round(window / step / 2));
+  return p.map((_, i) => {
+    const k = Math.min(w, i, p.length - 1 - i); // narrower toward the ends, which stay in place
+    const m = new THREE.Vector3();
+    for (let j = i - k; j <= i + k; j++) m.add(p[j]);
+    return m.divideScalar(2 * k + 1);
+  });
+}
+
+/** Tangent and a twist-free normal (parallel transport of `hint`) at each point of a path. */
+function frames(points, hint) {
+  const n = points.length;
+  const tangents = points.map((_, i) => points[Math.min(n - 1, i + 1)].clone().sub(points[Math.max(0, i - 1)]).normalize());
+  const normals = [];
+  let last = hint.clone();
+  for (const t of tangents) {
+    last = last.clone().addScaledVector(t, -last.dot(t));
+    if (last.lengthSq() < 1e-6) last.set(t.y, t.z, t.x).addScaledVector(t, -(t.x * t.y + t.y * t.z + t.z * t.x));
+    last.normalize();
+    normals.push(last);
+  }
+  return { tangents, normals };
+}
+
+/**
+ * Cord swept along dense points. UVs count cord circumferences both ways, so a cord's weave has the
+ * same size on every cord however long it is.
+ */
+function sweptCord(points, radius, hint, around = 8) {
+  const { tangents, normals } = frames(points, hint);
+  const pos = [], nor = [], uv = [], index = [];
+  const side = new THREE.Vector3(), d = new THREE.Vector3();
+  let s = 0;
+  points.forEach((p, i) => {
+    if (i) s += p.distanceTo(points[i - 1]);
+    side.crossVectors(tangents[i], normals[i]);
+    for (let j = 0; j <= around; j++) {
+      const a = (j / around) * Math.PI * 2;
+      d.copy(normals[i]).multiplyScalar(Math.cos(a)).addScaledVector(side, Math.sin(a));
+      pos.push(p.x + d.x * radius, p.y + d.y * radius, p.z + d.z * radius);
+      nor.push(d.x, d.y, d.z);
+      uv.push(s / (2 * Math.PI * radius), j / around);
+    }
+  });
+  const row = around + 1;
+  for (let i = 0; i + 1 < points.length; i++) for (let j = 0; j < around; j++) {
+    const a = i * row + j, b = a + row;
+    index.push(a, a + 1, b, a + 1, b + 1, b);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.setIndex(index);
+  return g;
+}
+
+/** A tube whose UVs count circumferences along its length (see sweptCord). */
+export function cordTube(points3, radius, closed = false) {
+  const g = tube(points3, radius, closed);
+  const turns = new THREE.CatmullRomCurve3(points3, closed, 'centripetal').getLength() / (2 * Math.PI * radius);
+  const uv = g.attributes.uv;
+  for (let i = 0; i < uv.count; i++) uv.setX(i, uv.getX(i) * turns);
+  return g;
+}
+
+// Link proportions, as fractions of the link size: ring radius, wire radius, and the distance between
+// neighbours when the chain is taut (each link's wire rests against the inside of the next).
+const LINKS = {
+  cable: { ring: 0.44, wire: 0.15, pitch: 0.58 },
+  rope: { ring: 0.44, wire: 0.13, pitch: 0.5 },
+  box: { ring: 0.5, wire: 0.14, pitch: 0.58 },
+};
+
+/**
+ * Chain links along a path (cable, rope or box), as a group. Links are spaced at the taut pitch so
+ * that neighbours interlock, and each turns a quarter from the last about a twist-free frame that
+ * starts at `hint` (the direction the first link faces).
+ */
+export function chainLinks(path, link, material, style = 'cable', { hint = new THREE.Vector3(0, 0, 1), closed = false } = {}) {
   const g = new THREE.Group();
-  const curve = new THREE.CatmullRomCurve3(path, false, 'centripetal');
-  const len = curve.getLength();
-  const count = Math.min(600, Math.max(2, Math.floor(len / (link * 0.8))));
-  const thick = Math.max(0.12, link * (style === 'box' ? 0.14 : 0.12));
+  const spec = LINKS[style] ?? LINKS.cable;
+  const dense = resample3(path, link * 0.1);
+  const len = dense.reduce((sum, p, i) => (i ? sum + p.distanceTo(dense[i - 1]) : 0), 0);
+  // An even count closes a ring of alternating links.
+  const count = Math.min(1200, Math.max(2, Math.round(len / (link * spec.pitch) / 2) * 2));
+  const thick = Math.max(0.1, link * spec.wire);
   const geo = style === 'box'
-    ? new THREE.TorusGeometry(link * 0.5, thick, 4, 4).rotateZ(Math.PI / 4)
-    : new THREE.TorusGeometry(link * 0.45, thick, 8, 18);
-  for (let i = 0; i <= count; i++) {
-    const tt = i / count;
+    ? new THREE.TorusGeometry(link * spec.ring, thick, 4, 4).rotateZ(Math.PI / 4)
+    : new THREE.TorusGeometry(link * spec.ring, thick, 8, 20);
+  const { tangents, normals } = frames(dense, hint);
+  const m4 = new THREE.Matrix4();
+  const side = new THREE.Vector3();
+  for (let i = 0; i < count + (closed ? 0 : 1); i++) {
+    const f = (i / count) * (dense.length - 1);
+    const k = Math.min(dense.length - 2, Math.floor(f));
     const m = mesh(geo, material);
-    m.position.copy(curve.getPointAt(tt));
-    m.quaternion.setFromUnitVectors(new THREE.Vector3(1, 0, 0), curve.getTangentAt(tt));
-    m.rotateX((style === 'rope' ? i * 0.7 : i % 2) * (Math.PI / 2));
+    m.position.lerpVectors(dense[k], dense[k + 1], f - k);
+    side.crossVectors(normals[k], tangents[k]);
+    m.quaternion.setFromRotationMatrix(m4.makeBasis(tangents[k], side, normals[k]));
+    m.rotateX(style === 'rope' ? i * 0.7 : (i % 2) * (Math.PI / 2) + 0.2);
     if (style === 'rope') m.scale.set(1, 0.7, 0.7);
-    else if (style === 'cable') m.scale.set(1, 1, 0.6); // flattened cable links, as drawn wire
+    else if (style === 'cable') m.scale.set(1, 1, 0.8); // slightly flattened, as diamond-cut wire
     g.add(m);
   }
   return g;
@@ -87,53 +192,68 @@ export function chainLinks(path, link, material, style = 'cable') {
 
 /** Half the width of a chain of this link size: the clearance its centre line needs. */
 export function chainRadius(link, style = 'cable') {
-  return link * (style === 'box' ? 0.5 : 0.45) + Math.max(0.12, link * (style === 'box' ? 0.14 : 0.12));
+  const spec = LINKS[style] ?? LINKS.cable;
+  return link * spec.ring + Math.max(0.1, link * spec.wire);
 }
 
-/** Upward strand from a start point, curving out of the frame on one side. */
-function upStrand(from, side, spread, zEnd) {
-  const pts = [from.clone()];
-  for (let i = 1; i <= 14; i++) {
-    const u = i / 14;
-    pts.push(new THREE.Vector3(
-      from.x + side * (u * spread * 0.25 + u * u * spread * 0.7),
-      from.y + u * spread * 1.5,
-      from.z + (zEnd - from.z) * Math.min(1, u * 2),
-    ));
+/**
+ * A hanging strand rising from `from` on one side: it leaves at slope `open` (sideways per mm of
+ * height) and steepens toward `steep` over about `reach` mm, as a chain or cord under its own weight.
+ */
+export function hangStrand(from, side, height, { open, steep, reach, depth = () => from.z }) {
+  const pts = [];
+  for (let i = 0; i <= 48; i++) {
+    const h = height * (i / 48) ** 1.5; // denser at the bend
+    const x = steep * h + (open - steep) * reach * (1 - Math.exp(-h / reach));
+    pts.push(new THREE.Vector3(from.x + side * x, from.y + h, depth(h)));
   }
   return pts;
 }
 
 /**
  * Chain through the hole of a hanging stone. The stone hangs with the top of its hole resting on the
- * chain; one strand rises across the front face, the other behind the stone.
+ * chain, which bends round both rounded edges of the hole; one strand rises across the front face, the
+ * other behind the stone.
  */
 export function chainThrough(stone, opts, material) {
   const hole = holeOf(stone);
   const rc = chainRadius(opts.link, opts.style);
   const g = follow(stone);
-  const zc = hole.z0 + hole.depth / 2;
-  const spread = Math.max(20, hole.outer * 2);
-  const frontDeg = opts.side === 'back' ? -28 : 28;
-  const strand = (deg, front) => {
-    const { n } = clockDir(deg);
-    const zf = front ? hole.z0 + hole.depth + rc : hole.z0 - rc;
-    const pts = [
-      new THREE.Vector3(0, hole.radius - rc, zc),
-      new THREE.Vector3(n.x * (hole.radius - rc * 0.3), n.y * (hole.radius - rc * 0.3), front ? zf - rc * 0.6 : zf + rc * 0.6),
-      new THREE.Vector3(n.x * (hole.radius + hole.round + 0.2), n.y * (hole.radius + hole.round + 0.2), zf),
-      new THREE.Vector3(n.x * (hole.outer - hole.round), n.y * (hole.outer - hole.round), zf),
-      new THREE.Vector3(n.x * (hole.outer + rc * 0.4), n.y * (hole.outer + rc * 0.4), front ? zf - hole.round * 0.6 : zf + hole.round * 0.6),
-    ];
-    const up = upStrand(pts[pts.length - 1], Math.sign(n.x) || 1, spread, zc);
-    return [...pts, ...up.slice(1)];
-  };
-  // One continuous chain: down the back strand, through the hole once, up the front strand.
-  const back = strand(-frontDeg, false).reverse();
-  const front = strand(frontDeg, true).slice(1);
-  g.add(chainLinks([...back, ...front], opts.link, material, opts.style));
+  g.add(chainLinks(chainThroughPath(hole, rc, opts), opts.link, material, opts.style));
   g.userData.noFrame = true;
   return g;
+}
+
+/** Centre line of a chain of half-width `rc` through a hole (stone-local), back strand first. */
+export function chainThroughPath(hole, rc, { link, side = 'front' }) {
+  const zc = hole.z0 + hole.depth / 2;
+  const s = side === 'back' ? -1 : 1; // the side the front strand leans to
+  const lean = 9; // clock angle where the chain crosses each edge of the hole
+  const round = hole.round + rc;
+  const bend = [];
+  for (let i = 0; i <= 24; i++) {
+    const u = i / 24; // 0 = back face, 1 = front face
+    const front = u >= 0.5;
+    const a = front ? Math.PI - (u - 0.5) * Math.PI : Math.PI + (0.5 - u) * Math.PI;
+    const rho = hole.radius + hole.round + round * Math.cos(a);
+    const z = (front ? hole.z0 + hole.depth - hole.round : hole.z0 + hole.round) + round * Math.sin(a);
+    const { n } = clockDir(s * lean * (2 * u - 1));
+    bend.push(new THREE.Vector3(n.x * rho, n.y * rho, z));
+  }
+  const height = Math.max(60, hole.outer * 5);
+  const strand = (from, dir) => hangStrand(from, dir, height, {
+    open: 0.62, steep: 0.36, reach: hole.outer * 1.5,
+    // Flat against the stone as far as its rim, then easing back to the middle plane.
+    depth: (h) => from.z + (zc - from.z) * THREE.MathUtils.smoothstep(h, hole.outer - hole.radius + rc, height),
+  });
+  const back = strand(bend[0], -s).reverse();
+  const front = strand(bend[bend.length - 1], s);
+  return smoothPath([...back, ...bend.slice(1, -1), ...front], link * 0.1, Math.min(link, round));
+}
+
+/** One side of a cord necklace above its last knot, for a stone of radius `outer`. */
+export function cordStrand(from, side, outer) {
+  return hangStrand(from, side, Math.max(60, outer * 6), { open: 0.95, steep: 0.12, reach: outer * 0.36 });
 }
 
 /**
@@ -146,25 +266,23 @@ export function cordLoop(stone, opts, material) {
   const g = follow(stone);
   const t = rc * 1.05;
   const zc = hole.z0 + hole.depth / 2;
-  const spread = Math.max(20, hole.outer * 2);
   const parts = new THREE.Group();
-  for (const s of [-1, 1]) parts.add(mesh(tube(barLoop(hole, 0, rc, s * t), rc, true), material));
-  // Tails: from the top of the rim straight up through the knots, then together a little further
-  // before they part (a cord hangs as a pair, it does not splay).
+  for (const s of [-1, 1]) parts.add(mesh(cordTube(barLoop(hole, 0, rc, s * t), rc, true), material));
+  // Tails: from the top of the rim straight up through the knots. They part where the last knot
+  // lets them go and grow steeper, as a soft cord hangs round a neck.
   const top = hole.outer + rc;
   const turns = opts.turns ?? 3;
-  const tube2 = rc * 0.92; // radius of a wrapping turn
+  const tube2 = rc * 0.62; // radius of a wrapping turn: the cord is pulled tight in a knot
   const knotLen = turns * tube2 * 2;
   const firstGap = rc * 1.2; // the first knot sits just above the stone
   const gapLen = rc * 3;
   const knotsEnd = top + firstGap + opts.wraps * knotLen + Math.max(0, opts.wraps - 1) * gapLen;
-  const together = knotsEnd + Math.max(6, hole.outer * 0.8);
   for (const s of [-1, 1]) {
     const start = new THREE.Vector3(s * t, top - rc * 0.5, zc);
-    const end = new THREE.Vector3(s * t, together, zc);
-    parts.add(mesh(tube([start, end], rc), material));
-    // Beyond, the strands part slowly and run out of the picture: not framed.
-    const away = mesh(tube(upStrand(end.clone().setY(end.y - rc), s, spread * 0.6, zc), rc), material);
+    const end = new THREE.Vector3(s * t, opts.wraps ? knotsEnd - rc * 0.8 : top + rc, zc);
+    parts.add(mesh(cordTube([start, end], rc), material));
+    // Beyond, each strand runs out of the picture: not framed.
+    const away = mesh(sweptCord(resample3(cordStrand(end, s, hole.outer), rc * 0.5), rc, new THREE.Vector3(0, 0, 1), 16), material);
     away.userData.noFrame = true;
     parts.add(away);
   }
@@ -183,127 +301,183 @@ export function cordLoop(stone, opts, material) {
   return g;
 }
 
-/** Path of a bracelet thread on one side: round the side bar, then out to the spacer bead. */
-export function sideThread(stone, deg, rc) {
-  const hole = holeOf(stone);
-  return barLoop(hole, deg, rc, 0);
+/**
+ * Path of a bracelet thread on one side, in stone-local coordinates: from the inside of the bead
+ * over the front face, through the hole and back behind the stone into the bead again. `reach` is
+ * the distance of the bead's centre (or of the knot, without a bead) from the stone's centre.
+ */
+export function sideThread(hole, deg, rc, reach) {
+  const { n } = clockDir(deg);
+  const zc = hole.z0 + hole.depth / 2;
+  const r = hole.round + rc;
+  const half = []; // front half, as [rho, z], from the bead to mid hole
+  half.push([reach, zc + rc * 0.2], [(reach + hole.outer) / 2, zc + rc * 0.5]);
+  const arc = (cx, a0, a1) => {
+    for (let i = 0; i <= 8; i++) {
+      const a = a0 + ((a1 - a0) * i) / 8;
+      half.push([cx + r * Math.cos(a), hole.z0 + hole.depth - hole.round + r * Math.sin(a)]);
+    }
+  };
+  arc(hole.outer - hole.round, Math.PI / 7, Math.PI / 2);
+  arc(hole.radius + hole.round, Math.PI / 2, Math.PI);
+  const back = half.map(([rho, z]) => [rho, 2 * zc - z]).reverse();
+  return [...half, ...back].map(([rho, z]) => new THREE.Vector3(n.x * rho, n.y * rho, z));
 }
 
 /**
  * Bracelet thread: on each side (3 and 9 o'clock) a cord or wire loops round the stone's bar through
- * the hole and runs out to a spacer bead touching the rim. Returns the group (stone-local) and the
- * bead centres in stone-local coordinates, where the band continues.
+ * the hole and ends inside a spacer bead next to the rim. Returns the group (stone-local), the points
+ * where the band continues (the bead centres) and the bead radius.
  */
 export function braceletThread(stone, opts, threadMat, beadMat) {
   const hole = holeOf(stone);
   const rc = opts.thickness / 2;
   const g = follow(stone);
   const zc = hole.z0 + hole.depth / 2;
+  const beadR = opts.bead ? opts.bead.size / 2 : 0;
+  // The bead touches the rim; the thread slips into it beside the point of contact.
+  const reach = hole.outer + (opts.bead ? beadR + rc * 0.2 : rc * 3);
   const ends = [];
   for (const deg of [90, 270]) {
     const { n } = clockDir(deg);
-    if (hole.axis === 'x') {
-      // A bead is threaded straight through: the thread crosses it along X.
-      g.add(mesh(tube([new THREE.Vector3(0, 0, zc), new THREE.Vector3(n.x * (hole.outer + 0.2), 0, zc)], rc), threadMat));
-    } else {
-      g.add(mesh(tube(barLoop(hole, deg, rc, 0), rc, true), threadMat));
-    }
-    const beadR = opts.bead ? opts.bead.size / 2 : 0;
-    const beadC = new THREE.Vector3(n.x * (hole.outer + beadR + rc * 0.2), n.y * (hole.outer + beadR + rc * 0.2), zc);
-    // The thread leaves the rim and runs through the bead to the band beyond it.
-    const out = new THREE.Vector3(n.x * (hole.outer + 2 * beadR + rc * 3), n.y * (hole.outer + 2 * beadR + rc * 3), zc);
-    g.add(mesh(tube([new THREE.Vector3(n.x * (hole.outer + rc * 0.5), n.y * (hole.outer + rc * 0.5), zc), out], rc), threadMat));
+    const end = new THREE.Vector3(n.x * reach, n.y * reach, zc);
+    // A bead stone is threaded straight through along X; a donut's bar is wrapped.
+    const path = hole.axis === 'x' ? [new THREE.Vector3(0, 0, zc), end] : smoothPath(sideThread(hole, deg, rc, reach), rc * 0.4, rc);
+    g.add(mesh(sweptCord(resample3(path, rc * 0.5), rc, new THREE.Vector3(n.y, -n.x, 0), 14), threadMat));
     if (opts.bead) {
-      const b = mesh(new THREE.SphereGeometry(beadR, 32, 24), beadMat);
-      b.position.copy(beadC);
+      const b = mesh(new THREE.SphereGeometry(beadR, 48, 32), beadMat);
+      b.position.copy(end);
       g.add(b);
     }
-    // The band continues from the bead (it is knotted round the bead's far side), else from the thread end.
-    ends.push(opts.bead ? beadC : out);
+    ends.push(end);
   }
-  return { group: g, ends };
+  return { group: g, ends, beadRadius: beadR };
 }
 
 /** Wrist section exponent: a superellipse slightly rounder than an ellipse (the scene's forearm uses it too). */
 export const WRIST_EXPONENT = 2.4;
 
-/** Points along the wrist section in the YZ plane (x = 0), from angle a0 to a1 (0 = top, +Y). */
-function ellipseArc(a, b, a0, a1, steps) {
+/** Height of the wrist section pushed outward by `d`, at a distance z from its middle. */
+export function wristTop(a, b, d, z) {
+  let best = -Infinity;
+  for (const p of wristSection(a, b, d, 720)) if (Math.abs(p.z - z) < 0.5) best = Math.max(best, p.y);
+  return best;
+}
+
+/** The wrist section in the YZ plane (x = 0) pushed outward by `d`, as a closed list of points. */
+function wristSection(a, b, d, steps) {
   const pts = [];
-  const e = 2 / WRIST_EXPONENT;
-  for (let i = 0; i <= steps; i++) {
-    const t = a0 + ((a1 - a0) * i) / steps;
+  const k = WRIST_EXPONENT;
+  for (let i = 0; i < steps; i++) {
+    const t = (i / steps) * Math.PI * 2;
     const c = Math.cos(t), s = Math.sin(t);
-    pts.push(new THREE.Vector3(0, b * Math.sign(c) * Math.abs(c) ** e, a * Math.sign(s) * Math.abs(s) ** e));
+    const y = Math.sign(c) * Math.abs(c) ** (2 / k), z = Math.sign(s) * Math.abs(s) ** (2 / k);
+    const ny = (Math.sign(y) * Math.abs(y) ** (k - 1)) / b, nz = (Math.sign(z) * Math.abs(z) ** (k - 1)) / a;
+    const l = Math.hypot(ny, nz);
+    pts.push(new THREE.Vector3(0, b * y + (d * ny) / l, a * z + (d * nz) / l));
   }
   return pts;
 }
 
 /**
- * Band around the wrist from one bead end to the other, passing under the wrist. `from` and `to` are
- * world points (the thread ends); the band follows an ellipse of half-width `a` and half-height `b`.
+ * Band round the wrist from one bead to the other, passing under the wrist, pulled taut: straight from
+ * each bead to the skin, then along it. `from` and `to` are world points with x = 0; the wrist has
+ * half-width `a` and half-height `b`; `clearance` keeps the band's centre line off the skin.
  */
-export function bandPath(from, to, a, b) {
-  const angleOf = (p) => Math.atan2(p.z / a, p.y / b);
-  let a0 = angleOf(from), a1 = angleOf(to);
-  // Go the long way round (under the wrist), not across the top under the stone.
-  if (a1 < a0) [a0, a1] = [a1, a0];
-  const forward = a1 - a0;
-  const pts = forward < Math.PI ? ellipseArc(a, b, a1 + 0.12, a0 + 2 * Math.PI - 0.12, 120) : ellipseArc(a, b, a0 + 0.12, a1 - 0.12, 120);
-  const first = from.distanceTo(pts[0]) < to.distanceTo(pts[0]) ? from : to;
-  const last = first === from ? to : from;
-  return [first.clone(), ...pts, last.clone()];
+export function bandPath(from, to, a, b, clearance) {
+  // The taut line is the convex hull of the beads and the wrist section.
+  const pts = [from, to, ...wristSection(a, b, clearance, 720)].sort((p, q) => p.z - q.z || p.y - q.y);
+  const cross = (o, p, q) => (p.z - o.z) * (q.y - o.y) - (p.y - o.y) * (q.z - o.z);
+  const chain = (list) => {
+    const h = [];
+    for (const p of list) {
+      while (h.length > 1 && cross(h[h.length - 2], h[h.length - 1], p) <= 0) h.pop();
+      h.push(p);
+    }
+    h.pop();
+    return h;
+  };
+  const hull = [...chain(pts), ...chain(pts.slice().reverse())];
+  const i = hull.indexOf(from), j = hull.indexOf(to);
+  if (i < 0 || j < 0) throw new Error('the band starts inside the wrist');
+  const walk = (s, e) => {
+    const out = [];
+    for (let k = s; ; k = (k + 1) % hull.length) { out.push(hull[k]); if (k === e) return out; }
+  };
+  const lowest = (list) => Math.min(...list.map((p) => p.y));
+  const one = walk(i, j), two = walk(j, i).reverse();
+  return (lowest(one) <= lowest(two) ? one : two).map((p) => p.clone());
+}
+
+/** Number and spacing of the half knots of a band along a path, between two beads of radius `inset`. */
+export function knotLayout(length, width, thickness, inset) {
+  const run = length - 2 * inset;
+  const count = Math.max(4, Math.round(run / Math.min(width * 0.25, thickness * 0.5)));
+  return { count, pitch: run / count };
 }
 
 /**
- * Flat braided (macramé) band along a path: a rounded flat section whose outer face carries the
- * chevron relief of square knots (period about 0.75 × width). `lateral` is the across-band direction
- * (the arm axis); the outer face points away from that axis.
+ * Flat braided (macramé) band along a path: a sinnet of square knots. One cord crosses the front from
+ * edge to edge at every half knot, the other crosses behind and loops over the first at the edges,
+ * both round a flat core. `lateral` is the across-band direction (the arm axis); the front faces away
+ * from that axis. The band leaves each end narrow, from inside a bead of radius `inset`.
  */
-export function braidedBand(path, width, thickness, material, lateral = new THREE.Vector3(1, 0, 0)) {
-  const curve = new THREE.CatmullRomCurve3(path, false, 'centripetal');
-  const len = curve.getLength();
-  const N = Math.min(2400, Math.max(60, Math.round(len / 0.2)));
-  const M = 24;
-  const a = width / 2, b = thickness / 2;
-  const period = width * 0.75;
-  const pos = new Float32Array((N + 1) * M * 3);
-  const p = new THREE.Vector3(), out = new THREE.Vector3(), lat = lateral.clone().normalize();
-  for (let i = 0; i <= N; i++) {
-    const u = i / N;
-    curve.getPointAt(u, p);
-    // Outward: away from the arm axis (the band goes round it).
-    out.set(0, p.y, p.z).normalize();
-    for (let j = 0; j < M; j++) {
-      const ang = (j / M) * Math.PI * 2;
-      const c = Math.cos(ang), sn = Math.sin(ang);
-      const x = a * Math.sign(c) * Math.abs(c) ** (1 / 3);
-      let y = b * Math.sign(sn) * Math.abs(sn) ** (1 / 3);
-      if (y > 0) {
-        // Square knots: rounded lumps alternating left and right (each half-knot), slanted toward the
-        // middle, with the core cords as a low ridge down the centre.
-        const along = (u * len) / period;
-        const side = x < 0 ? 0 : 0.5;
-        const slant = (Math.abs(x) / a) * 0.35;
-        const lump = (0.5 + 0.5 * Math.cos(2 * Math.PI * (along + side - slant))) ** 2;
-        const across = Math.sin(Math.PI * Math.min(1, Math.abs(x) / a));
-        const core = Math.exp(-((x / (a * 0.18)) ** 2)) * 0.35;
-        y += thickness * (0.3 * lump * across + core * 0.6);
-      }
-      const k = (i * M + j) * 3;
-      pos[k] = p.x + lat.x * x + out.x * y;
-      pos[k + 1] = p.y + lat.y * x + out.y * y;
-      pos[k + 2] = p.z + lat.z * x + out.z * y;
-    }
+export function braidedBand(path, width, thickness, material, { lateral = new THREE.Vector3(1, 0, 0), inset = 0 } = {}) {
+  const line = smoothPath(path, 0.1, 1.5);
+  let length = 0;
+  for (let i = 1; i < line.length; i++) length += line[i].distanceTo(line[i - 1]);
+  const { count, pitch } = knotLayout(length, width, thickness, inset);
+  const r = pitch * 0.54; // neighbouring turns press against each other
+  const a = width / 2 - r, h = thickness / 2 - r;
+  const lat = lateral.clone().normalize();
+  const { tangents } = frames(line, lat);
+  // The faces of the core wind the other way when the path runs against lateral x outward.
+  const flipped = new THREE.Vector3().crossVectors(lat, tangents[line.length >> 1]).dot(line[line.length >> 1]) < 0;
+  const place = (s, x, y) => {
+    const f = THREE.MathUtils.clamp(s / length, 0, 1) * (line.length - 1);
+    const k = Math.min(line.length - 2, Math.floor(f));
+    const out = new THREE.Vector3().crossVectors(lat, tangents[k]);
+    if (flipped) out.negate(); // away from the arm axis
+    return line[k].clone().lerp(line[k + 1], f - k).addScaledVector(lat, x).addScaledVector(out, y);
+  };
+  // Narrow where it comes out of the bead, full width after the first knot.
+  const grow = (s) => {
+    const d = Math.min(s, length - s) - inset;
+    return inset ? THREE.MathUtils.lerp(0.45, 1, THREE.MathUtils.smoothstep(d, 0, pitch * 1.4)) : 1;
+  };
+  const g = new THREE.Group();
+  const per = 12;
+  const cords = [[], []];
+  for (let i = 0; i <= count * per; i++) {
+    const phi = (i / per) * Math.PI;
+    const s = inset + (i / per) * pitch;
+    const u = Math.sin(Math.cos(phi) * (Math.PI / 2)); // edge to edge, lingering at the edges
+    const w = grow(s);
+    const arch = Math.sqrt(Math.max(0, 1 - Math.abs(u) ** 3));
+    cords[0].push(place(s, a * u * w, h * (arch + 0.15 * (1 - arch)) * w));
+    cords[1].push(place(s, -a * u * w, h * (-arch + 0.85 * u ** 6) * w));
   }
-  const index = [];
+  for (const c of cords) g.add(mesh(sweptCord(c, r, lat), material));
+  // The core the knots are tied round, from bead centre to bead centre.
+  const N = Math.round(length / 0.4), M = 12;
+  const pos = [], uv = [], index = [];
+  for (let i = 0; i <= N; i++) for (let j = 0; j <= M; j++) {
+    const s = (length * i) / N, t = (j / M) * Math.PI * 2;
+    const c = Math.cos(t), n = Math.sin(t), w = grow(s);
+    const p = place(s, a * 0.95 * w * Math.sign(c) * Math.abs(c) ** 0.5, h * 0.9 * w * Math.sign(n) * Math.abs(n) ** 0.5);
+    pos.push(p.x, p.y, p.z);
+    uv.push(s / (2 * Math.PI * r), (j / M) * 3);
+  }
   for (let i = 0; i < N; i++) for (let j = 0; j < M; j++) {
-    const a0 = i * M + j, a1 = i * M + ((j + 1) % M), b0 = (i + 1) * M + j, b1 = (i + 1) * M + ((j + 1) % M);
-    index.push(a0, b0, a1, a1, b0, b1);
+    const p = i * (M + 1) + j, q = p + M + 1;
+    if (flipped) index.push(p, p + 1, q, p + 1, q + 1, q);
+    else index.push(p, q, p + 1, p + 1, q, q + 1);
   }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  g.setIndex(index);
-  g.computeVertexNormals();
-  return mesh(g, material);
+  const core = new THREE.BufferGeometry();
+  core.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  core.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  core.setIndex(index);
+  core.computeVertexNormals();
+  g.add(mesh(core, material));
+  return g;
 }

@@ -4,7 +4,7 @@
 import * as THREE from 'three';
 import {
   outline, offset, atClock, bounds2, shapeOf, planarUV, domeGeometry, facetedGeometry, tube,
-  leafGeometry, spiralPoints, perimeter, resample, normalAt,
+  leafGeometry, spiralPoints, perimeter, resample, normalAt, ringSurface, ringSlice, domeRings, slabRings,
 } from './geometry.js';
 
 const DEG = Math.PI / 180;
@@ -102,13 +102,69 @@ function registerStone(ctx, part, obj, record) {
   return obj;
 }
 
+/** A photo with a hole keeps the flat cut-out treatment, whose alpha cuts the hole. */
+const solidPhoto = (src) => src && !src.hole_ratio;
+
 const builders = {};
+
+/**
+ * A photo stone as a rounded solid. The face shows the photo as photographed (unlit, planar); the side
+ * and back were never photographed: they take the colour of the photo's rim at the same outline point
+ * and are lit as polished stone. Between the two the photo fades out over the side.
+ */
+function photoSolid(part, src, ctx, solid, pts, width, length) {
+  const { photo } = part.material;
+  const { rings, face, fade, back, caps } = solid;
+  const n = pts.length;
+  const box = new THREE.Box2(new THREE.Vector2(-width / 2, -length / 2), new THREE.Vector2(width / 2, length / 2));
+  const g = planarUV(ringSurface(rings, caps), box, src.uv_box);
+  const fill = src.colour ?? '#5f8f6a';
+  const count = g.attributes.position.count;
+
+  const fadeGeo = ringSlice(g.clone().setAttribute('color', new THREE.BufferAttribute(Float32Array.from({ length: count * 4 }, (_, k) => {
+    if (k % 4 < 3) return 1;
+    const t = Math.min(1, Math.max(0, (Math.floor((k >> 2) / n) - face) / (fade - face)));
+    return 1 - t * t * (3 - 2 * t);
+  }), 4)), n, face, fade);
+
+  // Side: every ring looks up the photo at the same outline point, 8 % inside the rim.
+  const rim = pts.map((p) => p.clone().multiplyScalar(0.92));
+  const sideGeo = g.clone();
+  const flat = new THREE.BufferGeometry();
+  flat.setAttribute('position', new THREE.Float32BufferAttribute(Array.from({ length: count }, (_, i) => [rim[i % n].x, rim[i % n].y, 0]).flat(), 3));
+  sideGeo.setAttribute('uv', planarUV(flat, box, src.uv_box).attributes.uv);
+  const colours = rimColours(ctx.photos?.[photo]?.image, src.uv_box, pts, box);
+  if (colours) {
+    const col = new Float32Array(count * 4);
+    for (let i = 0; i < count; i++) {
+      const ring = Math.floor(i / n);
+      const c = ring > back ? colours.mean
+        : colours.near[i % n].clone().lerp(colours.far[i % n], Math.min(1, Math.max(0, (ring - face) / (back - face))));
+      col.set([c.r, c.g, c.b, 1], i * 4);
+    }
+    sideGeo.setAttribute('color', new THREE.BufferAttribute(col, 4));
+  }
+  const m = new THREE.Group();
+  const over = mesh(fadeGeo, ctx.material({ photo, fill, fade: true }));
+  over.castShadow = over.receiveShadow = false;
+  m.add(
+    mesh(ringSlice(g, n, -1, face), ctx.material({ photo, fill })),
+    mesh(ringSlice(sideGeo, n, face, null), ctx.material(colours ? { color: fill, kind: 'stone-rim' } : { photo, fill, lit: true })),
+    over,
+  );
+  return m;
+}
 
 builders.cabochon = (part, r, ctx) => {
   const { length, width, src } = stoneSize(part, r, ctx, 18, NaN);
   const shape = stoneShape(part, r, src);
   const height = r.num('height', src?.height_mm ?? Math.min(length, width) * 0.4, 0.3, 100);
   const pts = outline(shape === 'round' ? 'oval' : shape, shape === 'round' ? width : width, shape === 'round' ? width : length, 128, src?.outline);
+  if (solidPhoto(src)) {
+    const solid = domeRings(pts, height, height * 0.08);
+    const len = shape === 'round' ? width : length;
+    return registerStone(ctx, part, photoSolid(part, src, ctx, solid, pts, width, len), { outline: pts, width, length: len, back: -height * 0.08, girdle: 0, top: height, kind: 'cabochon', surface: solid.surface, rimZ: solid.rimZ });
+  }
   const g = domeGeometry(pts, height, height * 0.08);
   planarUV(g, bounds2(pts), src?.uv_box);
   const m = mesh(g, ctx.material(part.material, 'jade-apple-green'));
@@ -121,6 +177,10 @@ builders.plaque = (part, r, ctx) => {
   const thickness = r.num('thickness', 5, 0.5, 60);
   const corner = r.num('corner', Math.min(thickness * 0.35, 2), 0, 20);
   const pts = outline(shape, width, length, 160, src?.outline);
+  if (solidPhoto(src)) {
+    const solid = slabRings(pts, thickness, corner);
+    return registerStone(ctx, part, photoSolid(part, src, ctx, solid, pts, width, length), { outline: pts, width, length, back: 0, girdle: thickness / 2, top: thickness, kind: 'plaque', surface: solid.surface, rimZ: solid.rimZ });
+  }
   const inner = offset(pts, -corner);
   const g = new THREE.ExtrudeGeometry(shapeOf(inner), { depth: Math.max(0.01, thickness - 2 * corner), bevelEnabled: corner > 0, bevelThickness: corner, bevelSize: corner, bevelSegments: 8, curveSegments: 48 });
   g.translate(0, 0, corner);
@@ -234,18 +294,72 @@ builders.donut = (part, r, ctx) => {
   });
 };
 
+/** The pixels of a decoded image ({ data, width, height }, RGBA), or null without one (tests). */
+function imagePixels(image) {
+  if (!image || typeof document === 'undefined' || !image.width) return null;
+  const c = document.createElement('canvas');
+  c.width = image.width; c.height = image.height;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.drawImage(image, 0, 0);
+  return g.getImageData(0, 0, c.width, c.height);
+}
+
+/**
+ * The photo's colour just inside the rim (80 to 94 % of the way out) at each outline point, without its
+ * brightest fifth (glare): `near` smoothed a little along the outline, `far` widely, `mean` over all.
+ * Linear colours; null without a decoded image.
+ */
+function rimColours(image, uvBox, pts, box) {
+  const img = imagePixels(image);
+  if (!img) return null;
+  const [l, t, r, b] = Array.isArray(uvBox) ? uvBox : [0, 0, 1, 1];
+  const size = box.getSize(new THREE.Vector2());
+  const n = pts.length;
+  const samples = pts.map((p) => {
+    const px = [];
+    for (let k = 0; k < 8; k++) {
+      const f = 0.8 + 0.02 * k;
+      const x = Math.round((l + (r - l) * ((p.x * f - box.min.x) / size.x)) * img.width - 0.5);
+      const y = Math.round((t + (b - t) * ((box.max.y - p.y * f) / size.y)) * img.height - 0.5);
+      const i = (y * img.width + x) * 4;
+      if (x >= 0 && y >= 0 && x < img.width && y < img.height && img.data[i + 3] >= 200) px.push([img.data[i], img.data[i + 1], img.data[i + 2]]);
+    }
+    return px;
+  });
+  if (!samples.some((px) => px.length)) return null;
+  const average = (px) => {
+    px.sort((p, q) => (p[0] + p[1] + p[2]) - (q[0] + q[1] + q[2]));
+    const keep = px.slice(0, Math.ceil(px.length * 0.8));
+    const [cr, cg, cb] = [0, 1, 2].map((d) => keep.reduce((s, p) => s + p[d], 0) / keep.length / 255);
+    return new THREE.Color().setRGB(cr, cg, cb, THREE.SRGBColorSpace);
+  };
+  const mean = average(samples.flat());
+  const local = samples.map((_, i) => {
+    const px = [-2, -1, 0, 1, 2].flatMap((d) => samples[(i + d + n) % n]);
+    return px.length ? average(px) : mean;
+  });
+  const smooth = (sigma) => local.map((_, i) => {
+    const c = new THREE.Color(0, 0, 0);
+    const reach = Math.ceil(sigma * 2.5);
+    let sum = 0;
+    for (let d = -reach; d <= reach; d++) {
+      const w = Math.exp(-(d * d) / (2 * sigma * sigma)), q = local[(((i + d) % n) + n) % n];
+      c.r += q.r * w; c.g += q.g * w; c.b += q.b * w; sum += w;
+    }
+    return c.multiplyScalar(1 / sum);
+  });
+  return { near: smooth(n * 0.015), far: smooth(n * 0.06), mean };
+}
+
 /**
  * Samples a photo stone's colours on rings: returns (fromFrac, toFrac, angle) => THREE.Color (linear),
  * averaging the band between the two radii (fractions of the stone's half-size) over a small angular
  * window and dropping its brightest fifth (specular glare). Null without a decoded image (tests).
  */
 function ringSampler(image, uvBox) {
-  if (!image || typeof document === 'undefined' || !image.width) return null;
-  const c = document.createElement('canvas');
-  c.width = image.width; c.height = image.height;
-  const g = c.getContext('2d', { willReadFrequently: true });
-  g.drawImage(image, 0, 0);
-  const data = g.getImageData(0, 0, c.width, c.height).data;
+  const c = imagePixels(image);
+  if (!c) return null;
+  const { data } = c;
   const [l, t, r, b] = Array.isArray(uvBox) ? uvBox : [0, 0, 1, 1];
   const cx = ((l + r) / 2) * c.width, cy = ((t + b) / 2) * c.height;
   const hx = ((r - l) / 2) * c.width, hy = ((b - t) / 2) * c.height;
@@ -364,12 +478,45 @@ function wall(outer, inner, z0, height, material, bevel = 0.12) {
   return mesh(g, material);
 }
 
+/** Bezel wall round a stone with a known surface: upright to the girdle, then closing onto the stone. */
+function lipGeometry(s, thickness, base, topZ) {
+  const gap = 0.03;
+  const closeTo = Math.max(s.rimZ, s.girdle + (s.top - s.girdle) * 0.5); // a higher wall stands upright from here
+  const inner = (z) => offset(s.surface(Math.min(Math.max(z, s.girdle), closeTo)), gap);
+  // The wall thins to 70 % at a lip that closes over the stone.
+  const tipW = topZ > s.girdle ? thickness * 0.7 : thickness;
+  const r = Math.min(tipW / 2, (topZ - base) * 0.45);
+  const lipZ = topZ - r;
+  const width = (z) => thickness + (tipW - thickness) * Math.min(1, Math.max(0, (z - s.girdle) / Math.max(0.01, lipZ - s.girdle)));
+  const outer = (z) => offset(inner(z), width(z));
+  const at = (pts, z) => pts.map((p) => new THREE.Vector3(p.x, p.y, z));
+  const heights = [base + 0.08];
+  for (let i = 0; i <= 10; i++) {
+    const z = Math.min(s.girdle, lipZ) + (Math.max(0, lipZ - s.girdle) * i) / 10;
+    if (z > heights[heights.length - 1] + 0.01) heights.push(z);
+  }
+  const rings = heights.map((z) => at(inner(z), z));
+  const [a, b] = [inner(lipZ), outer(lipZ)];
+  for (let i = 1; i < 10; i++) {
+    const t = (i / 10) * Math.PI;
+    rings.push(at(a.map((p, k) => p.clone().lerp(b[k], (1 - Math.cos(t)) / 2)), lipZ + r * Math.sin(t)));
+  }
+  heights.slice().reverse().forEach((z) => rings.push(at(outer(z), z)));
+  const foot = inner(base);
+  rings.push(at(offset(foot, thickness - 0.08), base), at(offset(foot, 0.08), base));
+  return ringSurface(rings);
+}
+
 builders.bezel = (part, r, ctx, label) => {
   const s = around(part, r, ctx, label); if (!s) return null;
   const thickness = r.num('thickness', 0.8, 0.2, 6);
-  const height = r.num('height', (s.girdle - s.back) + (s.top - s.girdle) * 0.3 + 0.6, 0.3, 60);
+  const height = r.num('height', (s.rimZ ?? s.girdle + (s.top - s.girdle) * 0.3) - s.back + 0.6, 0.3, 60);
   const base = s.back - 0.6;
   const g = follow(s);
+  if (s.surface) {
+    g.add(mesh(lipGeometry(s, thickness, base, base + height), metalOf(part, ctx)));
+    return g;
+  }
   g.add(wall(offset(s.outline, thickness + 0.05), offset(s.outline, 0.05), base, height, metalOf(part, ctx)));
   return g;
 };
@@ -395,13 +542,25 @@ builders.prongs = (part, r, ctx, label) => {
   const g = follow(s);
   const tipZ = s.girdle + (s.top - s.girdle) * 0.3;
   const baseZ = s.back - 1.5;
+  // Where the stone's surface is known the prongs rise from a smaller base rail, follow the stone's
+  // side, pressed slightly in, and bend over its edge.
+  const foot = 1 - Math.min(0.4, 4 / Math.min(s.width, s.length));
+  const onSurface = (index, n) => {
+    const at = (d, z) => { const p = s.surface(z)[index]; return new THREE.Vector3(p.x + n.x * d, p.y + n.y * d, z); };
+    const high = s.kind === 'plaque' ? s.rimZ + (s.top - s.rimZ) * 0.4 : s.rimZ;
+    const b = s.outline[index];
+    const path = [new THREE.Vector3(b.x * foot, b.y * foot, baseZ), at(t * 0.42, s.girdle)];
+    for (const u of [0.35, 0.65, 0.85]) path.push(at(t * (0.42 - 0.1 * u), s.girdle + (high - s.girdle) * u));
+    path.push(at(0, high + t * 0.25));
+    return path;
+  };
   const make = (deg) => {
-    const { point: p, normal: n } = atClock(s.outline, deg);
+    const { index, point: p, normal: n } = atClock(s.outline, deg);
     const at = (d, z) => new THREE.Vector3(p.x + n.x * d, p.y + n.y * d, z);
-    const pts = [at(t * 0.9, baseZ), at(t * 0.75, s.girdle - 0.2), at(t * 0.3, s.girdle + (tipZ - s.girdle) * 0.5), at(-t * 0.5, tipZ)];
+    const pts = s.surface ? onSurface(index, n) : [at(t * 0.9, baseZ), at(t * 0.75, s.girdle - 0.2), at(t * 0.3, s.girdle + (tipZ - s.girdle) * 0.5), at(-t * 0.5, tipZ)];
     g.add(mesh(tube(pts, t / 2), mat));
     const tip = mesh(new THREE.SphereGeometry(style === 'round' ? t * 0.62 : t * 0.5, 20, 14), mat);
-    tip.position.copy(pts[3]);
+    tip.position.copy(pts[pts.length - 1]);
     if (style === 'claw') tip.scale.set(1, 1, 0.6);
     g.add(tip);
   };
@@ -410,8 +569,14 @@ builders.prongs = (part, r, ctx, label) => {
     if (style === 'double') { make(deg - 4); make(deg + 4); } else make(deg);
   }
   // Basket rail joining the prong bases.
-  const rail = offset(s.outline, t * 0.85).map((p) => new THREE.Vector3(p.x, p.y, baseZ + 0.6));
-  g.add(mesh(tube(resample(rail.map((v) => new THREE.Vector2(v.x, v.y)), 96).map((v) => new THREE.Vector3(v.x, v.y, baseZ + 0.6)), t * 0.38, true), mat));
+  const rail = (pts, z) => g.add(mesh(tube(resample(pts, 96).map((v) => new THREE.Vector3(v.x, v.y, z)), t * 0.38, true), mat));
+  if (s.surface) {
+    const scaled = (k) => s.outline.map((p) => p.clone().multiplyScalar(k));
+    rail(scaled(foot), baseZ);
+    // Seat touching the stone's back near its edge, where the prongs cross it.
+    const seatZ = s.back - t * 0.3;
+    rail(scaled(foot + ((1 - foot) * (seatZ - baseZ)) / (s.girdle - baseZ)), seatZ);
+  } else rail(offset(s.outline, t * 0.85), baseZ + 0.6);
   return g;
 };
 

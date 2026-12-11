@@ -23,11 +23,43 @@ pub fn check_project_id(id: &str) -> Result<()> {
     }
 }
 
-/// A readable id from a title: "Lotus Pendant (v2)" -> "lotus-pendant-v2".
+/// The base letters of an accented Latin letter (Vietnamese and western European), lower case.
+fn base_letter(c: char) -> Option<&'static str> {
+    const TABLE: [(&str, &str); 15] = [
+        ("a", "àáảãạăằắẳẵặâầấẩẫậäåā"),
+        ("c", "çćč"),
+        ("d", "đð"),
+        ("e", "èéẻẽẹêềếểễệëēę"),
+        ("i", "ìíỉĩịîïī"),
+        ("l", "ł"),
+        ("n", "ñńň"),
+        ("o", "òóỏõọôồốổỗộơờớởỡợöøō"),
+        ("s", "śš"),
+        ("u", "ùúủũụưừứửữựûüūů"),
+        ("y", "ỳýỷỹỵÿ"),
+        ("z", "źžż"),
+        ("ae", "æ"),
+        ("oe", "œ"),
+        ("ss", "ß"),
+    ];
+    let lower = c.to_lowercase().next()?;
+    TABLE
+        .iter()
+        .find(|(_, set)| set.contains(lower))
+        .map(|(base, _)| *base)
+}
+
+/// A readable id from a title: "Lotus Pendant (v2)" -> "lotus-pendant-v2", "Ngọc bích" -> "ngoc-bich".
 pub fn slugify(title: &str) -> String {
     let mut out = String::new();
     for c in title.chars() {
-        if c.is_ascii_alphanumeric() {
+        if ('\u{300}'..='\u{36f}').contains(&c) {
+            // An accent typed as its own character, after its letter.
+            continue;
+        }
+        if let Some(base) = base_letter(c) {
+            out.push_str(base);
+        } else if c.is_ascii_alphanumeric() {
             out.push(c.to_ascii_lowercase());
         } else if !out.ends_with('-') && !out.is_empty() {
             out.push('-');
@@ -102,7 +134,17 @@ mod tests {
     #[test]
     fn slugs() {
         assert_eq!(slugify("Lotus Pendant (v2)"), "lotus-pendant-v2");
-        assert_eq!(slugify("Ngọc bích"), "ng-c-b-ch");
+        assert_eq!(slugify("Ngọc bích"), "ngoc-bich");
+        assert_eq!(
+            slugify("Dây chuyền và vòng tay ngọc đồng điếu"),
+            "day-chuyen-va-vong-tay-ngoc-dong-dieu"
+        );
+        assert_eq!(slugify("ĐÊM LẶNG"), "dem-lang");
+        assert_eq!(slugify("Ngo\u{323}c"), "ngoc", "decomposed accents");
+        assert!(
+            valid_project_id("ng-c-b-ch"),
+            "ids made by 0.2.0 stay valid"
+        );
         assert_eq!(slugify("!!!"), "project");
         assert!(valid_project_id(&slugify(&"x y ".repeat(40))));
     }

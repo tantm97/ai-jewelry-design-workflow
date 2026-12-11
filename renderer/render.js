@@ -6,7 +6,8 @@ import * as THREE from 'three';
 import { HDRLoader } from './vendor/HDRLoader.js';
 import { OrbitControls } from './vendor/OrbitControls.js';
 import { buildModel, stoneDisclosure, captionNote } from './build.js';
-import { viewFor } from './layouts.js';
+import { viewFor, frameOf, pictureSize } from './layouts.js';
+import { addLightTent } from './scenes.js';
 
 const q = new URLSearchParams(location.search);
 const view = q.get('view') ?? 'three-quarter';
@@ -47,7 +48,7 @@ async function main() {
   }));
 
   const built = buildModel(concept.model, { photos, sources });
-  const W = innerWidth, H = innerHeight;
+  const [W, H] = pictureSize(window, interactive);
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
   // Captures render at twice the output size; the browser scales the canvas down (supersampling).
   renderer.setPixelRatio(interactive ? devicePixelRatio : 2);
@@ -66,30 +67,32 @@ async function main() {
   const hdr = await new HDRLoader().loadAsync('./vendor/studio_small_09_1k.hdr');
   hdr.mapping = THREE.EquirectangularReflectionMapping;
   scene.environment = pmrem.fromEquirectangular(hdr).texture;
+  // Polished metal reflects a light tent instead of a dark room; stones keep the plain studio light,
+  // which a pale jade would lose its shading without.
+  const tent = pmrem.fromEquirectangular(addLightTent(hdr, 0.3)).texture;
+  built.root.traverse((o) => {
+    for (const m of o.isMesh ? [o.material].flat() : []) {
+      if (m.metalness === 1) { m.envMap = tent; m.envMapRotation.set(0, 1.2, 0); }
+    }
+  });
   hdr.dispose();
   scene.environmentIntensity = 1.0;
   scene.environmentRotation = new THREE.Euler(0, 1.2, 0);
   scene.add(built.root);
 
   // Frame everything except chains, cords and hair sticks, which run out of the picture.
-  const box = new THREE.Box3();
-  built.root.updateMatrixWorld(true);
-  built.root.traverse((o) => {
-    if (!o.isMesh) return;
-    for (let p = o; p; p = p.parent) if (p.userData.noFrame) return;
-    box.expandByObject(o);
-  });
-  if (box.isEmpty()) box.set(new THREE.Vector3(-10, -10, -10), new THREE.Vector3(10, 10, 10));
+  const box = frameOf(built.root);
   const sphere = box.getBoundingSphere(new THREE.Sphere());
   const v = viewFor(built.layout ?? concept.model?.layout, view);
   const camera = new THREE.PerspectiveCamera(26, W / H, 0.1, 5000);
   const fit = sphere.radius / Math.sin((camera.fov * Math.PI) / 360);
   camera.up.copy(v.up);
-  camera.position.copy(sphere.center).addScaledVector(v.dir, fit * (showLabel ? 1.12 : 1.05));
+  camera.position.copy(sphere.center).addScaledVector(v.dir, fit * (showLabel ? 1.12 : 1.05) * (built.wrist ? 1.35 : 1));
   camera.lookAt(sphere.center);
 
-  // Soft shadow catcher: behind a hanging piece, under a band.
-  const catcher = new THREE.Mesh(new THREE.PlaneGeometry(sphere.radius * 30, sphere.radius * 30), new THREE.ShadowMaterial({ opacity: 0.16 }));
+  // Soft shadow catcher: behind a hanging piece, under the
+  // stone of a band. It never writes depth, so it cannot hide a part of the piece.
+  const catcher = new THREE.Mesh(new THREE.PlaneGeometry(sphere.radius * 30, sphere.radius * 30), new THREE.ShadowMaterial({ opacity: 0.16, depthWrite: false }));
   catcher.receiveShadow = true;
   if (v.kind === 'band') { catcher.rotation.x = -Math.PI / 2; catcher.position.y = box.min.y - 0.05; }
   else catcher.position.z = box.min.z - 0.4;
@@ -121,7 +124,10 @@ async function main() {
     left.append(b, ` ${concept.name ?? ''}`);
     const right = document.createElement('span');
     right.textContent = `${view} · ${note}`;
-    document.getElementById('label').append(left, right);
+    const caption = document.getElementById('label');
+    caption.append(left, right);
+    // A band may run behind the caption: the picture fades out under it, so it stays readable.
+    Object.assign(caption.style, { paddingTop: '34px', background: 'linear-gradient(rgba(236,232,225,0), rgba(236,232,225,0.94) 30px)' });
   }
 
   if (interactive) {
