@@ -14,6 +14,8 @@ export const METALS = {
   'gold-24k': { color: 0xfac84a, roughness: 0.16 },
   platinum: { color: 0xe4e8ee, roughness: 0.2, draft: 1.7 },
   'silver-925': { color: 0xf8f8f6, roughness: 0.22, draft: 1.7 },
+  // Stainless steel: a neutral grey, clearly darker than silver.
+  'steel-316l': { color: 0xb5b7b9, roughness: 0.24, draft: 1.5 },
 };
 
 /** Relative luminance (0 to 1) of an sRGB colour given as 0xrrggbb or '#rrggbb'. */
@@ -70,7 +72,23 @@ export function tracedJade(c, jade) {
 // Share of a jade preset's `translucency` that becomes transmission in a draft.
 const JADE_TRANSMISSION = 0.2;
 
-const CORDS = { red: 0xc2131f, black: 0x161616, brown: 0x5a3820, gold: 0xc9a34a, green: 0x1f5a35, white: 0xeeeeea };
+const CORDS = {
+  red: 0xc2131f, black: 0x161616, brown: 0x5a3820, gold: 0xc9a34a, green: 0x1f5a35, white: 0xeeeeea,
+  wine: 0x6e1423, navy: 0x1b2a4e, coffee: 0x3b2a20, beige: 0xd8c6a4, grey: 0x7d7f82, pink: 0xe49ab0,
+  purple: 0x5b3a82, yellow: 0xe6b422, orange: 0xd9641e, teal: 0x1f7a78,
+};
+
+// Cord kinds: how the surface is drawn. `weave` is the strength of the woven relief (0 = smooth).
+const CORD_KINDS = {
+  satin: { roughness: 0.62, specular: 0.6, weave: 0.6, sheen: 0.3, shade: 1 },
+  waxed: { roughness: 0.36, specular: 0.85, weave: 0, sheen: 0.1, shade: 0.92 },
+  cotton: { roughness: 0.92, specular: 0.25, weave: 0.9, sheen: 0.12, shade: 1 },
+  leather: { roughness: 0.74, specular: 0.4, weave: 0, sheen: 0, shade: 0.85 },
+};
+
+export function cordKinds() {
+  return Object.keys(CORD_KINDS);
+}
 
 export function metalNames() {
   return Object.keys(METALS);
@@ -287,6 +305,21 @@ export function createMaterials(photos, error) {
     return new THREE.MeshBasicMaterial({ color: 0xffffff, map: tex, toneMapped: false, transparent: true, alphaTest: 0.5 });
   }
 
+  /**
+   * A cord of one colour and kind. Satin is matte and woven with a faint sheen of its own colour;
+   * waxed is smooth with a soft sheen; cotton is dull and coarse; leather is smooth, dull and darker.
+   */
+  function cord(name, kind) {
+    const k = CORD_KINDS[kind];
+    const colour = new THREE.Color(CORDS[name]).multiplyScalar(k.shade);
+    if (k.weave) weave ??= cordWeave();
+    return new THREE.MeshPhysicalMaterial({
+      color: colour, roughness: k.roughness, specularIntensity: k.specular,
+      normalMap: k.weave ? weave : null, normalScale: new THREE.Vector2(k.weave, k.weave),
+      sheen: k.sheen, sheenRoughness: 0.5, sheenColor: colour.clone().lerp(new THREE.Color(0xffffff), 0.2),
+    });
+  }
+
   /** Resolve a material spec. `fallback` is used when spec is undefined. */
   return function material(spec, fallback) {
     const s = spec ?? fallback;
@@ -298,17 +331,10 @@ export function createMaterials(photos, error) {
       else if (Object.hasOwn(JADES, s)) m = jade(s);
       else if (Object.hasOwn(GEMS, s)) m = gem(s);
       else if (Object.hasOwn(OPAQUE, s)) m = opaque(s);
-      else if (s.startsWith('cord-') && Object.hasOwn(CORDS, s.slice(5))) {
-        // Matte satin cord: a woven surface with a faint sheen of its own colour, no plastic gloss.
-        const colour = new THREE.Color(CORDS[s.slice(5)]);
-        weave ??= cordWeave();
-        m = new THREE.MeshPhysicalMaterial({
-          color: colour, roughness: 0.62, specularIntensity: 0.6, normalMap: weave, normalScale: new THREE.Vector2(0.6, 0.6),
-          sheen: 0.3, sheenRoughness: 0.5, sheenColor: colour.clone().lerp(new THREE.Color(0xffffff), 0.2),
-        });
-      }
+      else if (s.startsWith('cord-') && Object.hasOwn(CORDS, s.slice(5))) m = cord(s.slice(5), 'satin');
     } else if (s && typeof s === 'object') {
       if (typeof s.melee === 'string' && Object.hasOwn(GEMS, s.melee)) m = melee(s.melee);
+      else if (typeof s.cord === 'string' && Object.hasOwn(CORDS, s.cord) && Object.hasOwn(CORD_KINDS, s.kind)) m = cord(s.cord, s.kind);
       else if (typeof s.photo === 'string') m = photo(s.photo, typeof s.fill === 'string' && /^#[0-9a-fA-F]{6}$/.test(s.fill) ? s.fill : null, s.lit === true, s.fade === true);
       else if (typeof s.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(s.color)) {
         const metallic = s.kind === 'metal';

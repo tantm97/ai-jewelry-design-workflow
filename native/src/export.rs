@@ -2,6 +2,7 @@
 //! the project's language. Conceptual only. Everything is checked before the folder is made, and the
 //! folder appears under its final name only when it is complete.
 
+use crate::catalog;
 use crate::clock;
 use crate::concepts;
 use crate::error::{fail, JdwError, Result};
@@ -96,6 +97,15 @@ struct Text {
     /// Cut-out notes of the segmentation, English to this language (empty for English).
     cutout_note_table: &'static [(&'static str, &'static str)],
     scaled_to: &'static str,
+    components: &'static str,
+    no_components: &'static str,
+    /// The header of the components table: item, name, kind, material, size, quantity, use, photo.
+    component_columns: &'static str,
+    photo_lost: &'static str,
+    custom_work: &'static str,
+    no_custom_work: &'static str,
+    /// Catalogue kinds, English to this language (empty for English).
+    kind_table: &'static [(&'static str, &'static str)],
 }
 
 const EN: Text = Text {
@@ -174,6 +184,13 @@ authenticity, treatment or internal integrity.",
     simulated: "simulated stone",
     cutout_note_table: &[],
     scaled_to: " to ",
+    components: "Components from the catalogue",
+    no_components: "No catalogue components were recorded for this design.",
+    component_columns: "| Item | Name | Kind | Material | Size (mm) | Quantity | Use | Photo |",
+    photo_lost: "no longer in the catalogue",
+    custom_work: "Custom work (to be made for this design)",
+    no_custom_work: "None recorded.",
+    kind_table: &[],
 };
 
 const VI: Text = Text {
@@ -289,6 +306,22 @@ tính xác thực, việc xử lý hay tình trạng bên trong của viên đá
         ("the cut-out is a copy scaled from ", "ảnh tách nền là bản thu nhỏ từ "),
     ],
     scaled_to: " xuống ",
+    components: "Linh kiện có sẵn trong danh mục",
+    no_components: "Thiết kế này chưa ghi linh kiện nào từ danh mục.",
+    component_columns: "| Mã | Tên | Loại | Chất liệu | Kích thước (mm) | Số lượng | Dùng cho | Ảnh |",
+    photo_lost: "không còn trong danh mục",
+    custom_work: "Phần phải làm riêng cho thiết kế này",
+    no_custom_work: "Chưa ghi phần nào.",
+    kind_table: &[
+        ("mount", "phôi gắn đá"),
+        ("bead", "hạt"),
+        ("charm", "charm"),
+        ("clasp", "khóa"),
+        ("cord", "dây"),
+        ("chain", "dây xích"),
+        ("finding", "phụ kiện"),
+        ("other", "khác"),
+    ],
 };
 
 fn text_of(language: &str) -> &'static Text {
@@ -374,6 +407,128 @@ struct Card {
     presets: BTreeSet<String>,
     /// Parents by id: Some(card) to copy into the package, None when missing.
     parents: Vec<(String, Option<Value>)>,
+    components: Vec<Component>,
+}
+
+/// A catalogue item as the concept recorded it when it was added, and its photo as the catalogue
+/// has it now.
+struct Component {
+    id: String,
+    name: String,
+    kind: String,
+    material: String,
+    size: Option<[f64; 3]>,
+    quantity: u64,
+    purpose: String,
+    /// Where the photo is, and its name in the package.
+    photo: Option<(PathBuf, String)>,
+    /// The item had a photo that is not there any more.
+    photo_lost: bool,
+}
+
+/// The components a stored concept lists. The concept file is untrusted: an entry without a
+/// well-formed item id is left out, and the photo's path comes from the catalogue, never from it.
+fn components_of(concept: &Value, root: &Path, stock: Option<&catalog::Index>) -> Vec<Component> {
+    let text = |v: &Value| one_line(v.as_str().unwrap_or(""));
+    concept["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let id = c["item"]
+                .as_str()
+                .filter(|id| catalog::parse_item_id(id).is_some())?;
+            let stored = stock
+                .and_then(|s| s.find(id))
+                .and_then(|item| Some((catalog::photo_path(root, item)?, item.photo.clone()?)));
+            let photo = stored.clone().filter(|(path, _)| path.is_file());
+            let size = c["size_mm"].as_array().and_then(|a| {
+                let n: Vec<f64> = a.iter().filter_map(Value::as_f64).collect();
+                (n.len() == 3 && n.iter().all(|x| x.is_finite() && (0.0..=500.0).contains(x)))
+                    .then(|| [n[0], n[1], n[2]])
+            });
+            Some(Component {
+                id: id.to_string(),
+                name: text(&c["name"]),
+                kind: text(&c["kind"]),
+                material: text(&c["material"]),
+                size,
+                quantity: c["quantity"].as_u64().unwrap_or(1),
+                purpose: text(&c["use"]),
+                photo_lost: stored.is_some() && photo.is_none(),
+                photo,
+            })
+        })
+        .collect()
+}
+
+/// "4" for a round item, "12 × 6" without a height, "20 × 15 × 7".
+fn size_text(s: [f64; 3]) -> String {
+    if s[0] == s[1] && s[1] == s[2] {
+        num(s[0])
+    } else if s[2] == 0.0 {
+        format!("{} × {}", num(s[0]), num(s[1]))
+    } else {
+        format!("{} × {} × {}", num(s[0]), num(s[1]), num(s[2]))
+    }
+}
+
+/// What the craftsman takes from stock and what has to be made.
+fn components_section(card: &Card, t: &Text) -> String {
+    let mut md = format!("## {}\n\n", t.components);
+    if card.components.is_empty() {
+        let _ = writeln!(md, "{}", t.no_components);
+    } else {
+        let _ = writeln!(
+            md,
+            "{}\n|---|---|---|---|---|---|---|---|",
+            t.component_columns
+        );
+    }
+    let or_dash = |s: &str| {
+        if s.is_empty() {
+            "—".to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    for c in &card.components {
+        let kind = t
+            .kind_table
+            .iter()
+            .find(|(en, _)| *en == c.kind)
+            .map_or(c.kind.as_str(), |(_, local)| local);
+        let photo = match &c.photo {
+            Some((_, name)) => format!("[{name}](components/{name})"),
+            None if c.photo_lost => t.photo_lost.to_string(),
+            None => "—".to_string(),
+        };
+        let _ = writeln!(
+            md,
+            "| {} | {} | {} | {} | {} | {} | {} | {photo} |",
+            c.id,
+            or_dash(&c.name),
+            or_dash(kind),
+            or_dash(&c.material),
+            c.size.map_or("—".to_string(), size_text),
+            c.quantity,
+            or_dash(&c.purpose),
+        );
+    }
+    let _ = writeln!(md, "\n## {}\n", t.custom_work);
+    let custom: Vec<&str> = card.concept["custom_work"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if custom.is_empty() {
+        let _ = writeln!(md, "{}", t.no_custom_work);
+    }
+    for line in custom {
+        let _ = writeln!(md, "- {}", one_line(line));
+    }
+    md
 }
 
 /// The name of a source's original photo in the package.
@@ -579,6 +734,7 @@ fn sheet(card: &Card, used: &BTreeMap<String, Source>, exported: &[String], t: &
     ] {
         let _ = writeln!(md, "## {title}\n\n{}", list(&c[key], t));
     }
+    let _ = writeln!(md, "{}", components_section(card, t));
     let _ = writeln!(md, "## {}\n\n{}", t.stone, stone_section(card, used, t));
     let _ = writeln!(
         md,
@@ -691,7 +847,12 @@ fn free_folder(exports: &Path, stamp: &str) -> String {
 }
 
 /// Reads and checks everything about one concept; writes nothing.
-fn card(dir: &Path, id: &str, decisions: &BTreeMap<String, Decision>) -> Result<Card> {
+fn card(
+    dir: &Path,
+    id: &str,
+    decisions: &BTreeMap<String, Decision>,
+    stock: Option<&catalog::Index>,
+) -> Result<Card> {
     let Some((round, _)) = ids::parse_concept_id(id) else {
         return Err(JdwError::new(format!("invalid concept id {id:?}")).hint("ids look like R1-02"));
     };
@@ -723,6 +884,7 @@ fn card(dir: &Path, id: &str, decisions: &BTreeMap<String, Decision>) -> Result<
             .filter(|s| s.len() <= 60 && !s.contains(['\n', '|', '`']))
             .collect(),
         parents,
+        components: components_of(&concept, dir.parent().unwrap_or(dir), stock),
         concept,
     })
 }
@@ -762,6 +924,9 @@ fn write_package(
             if let (Some(parent), false) = (parent, exported.contains(pid)) {
                 fsx::write_json(&cdir.join("parents").join(pid).join("concept.json"), parent)?;
             }
+        }
+        for (from, name) in card.components.iter().filter_map(|c| c.photo.as_ref()) {
+            fsx::copy(from, &cdir.join("components").join(name))?;
         }
         fsx::write_json(&cdir.join("concept.json"), &card.concept)?;
         let mut md = sheet(card, used, &exported, t);
@@ -867,9 +1032,12 @@ pub fn run(root: &Path, project_id: &str, wanted: &[String]) -> Result<Value> {
     }
     let t = text_of(&p.language);
     let index = sources::load(&dir)?;
+    // Photos of components come from the catalogue as it is now; without it the sheet still lists
+    // what the concept recorded.
+    let stock = catalog::load(root).ok();
     let cards = chosen
         .iter()
-        .map(|id| card(&dir, id, &decisions))
+        .map(|id| card(&dir, id, &decisions, stock.as_ref()))
         .collect::<Result<Vec<Card>>>()?;
     let used: BTreeMap<String, Source> = index
         .sources
@@ -1098,6 +1266,106 @@ mod tests {
         assert!(!readme.contains("Warnings"));
         assert!(readme.contains("| [R1-01](R1-01/design.md) | Lotus \\| one | approved | 3 |"));
         assert!(readme.contains("not CAD models or manufacturing specifications"));
+    }
+
+    /// Two catalogue items (K1 with a photo) and R1-01 rewritten to use both, with one line of
+    /// custom work, as `concept add` would have stored it.
+    fn with_components(root: &Path, dir: &Path) {
+        let photo = root.join("bead.png");
+        write_stone(&photo);
+        let bead = catalog::New {
+            photo: Some(&photo),
+            ..catalog::tests::bead("Silver | spacer")
+        };
+        catalog::add(root, &bead).unwrap();
+        let clasp = catalog::New {
+            kind: "clasp",
+            size: Some("12x6"),
+            ..catalog::tests::bead("Lobster clasp")
+        };
+        catalog::add(root, &clasp).unwrap();
+        let mut c = concept("R1-01", json!({ "photo": "S1" }), json!([]));
+        c["components"] = json!([
+            { "item": "K1", "quantity": 2, "use": "either side of the stone", "name": "Silver | spacer",
+              "kind": "bead", "material": "silver 925", "size_mm": [4.0, 4.0, 4.0] },
+            { "item": "K2", "quantity": 1, "name": "Lobster clasp", "kind": "clasp",
+              "material": "silver 925", "size_mm": [12.0, 6.0, 0.0] },
+            { "item": "../../x", "name": "not an item" }
+        ]);
+        c["custom_work"] = json!(["Silver bezel\n20 x 15 mm"]);
+        fsx::write_json(&ids::concept_path(dir, "R1-01").unwrap(), &c).unwrap();
+    }
+
+    #[test]
+    fn the_sheet_lists_components_and_custom_work_for_the_craftsman() {
+        let (root, dir) = setup("export-components", "en");
+        with_components(&root, &dir);
+        project::decide(&dir, "R1-01", true, "command", "").unwrap();
+        // The catalogue changes after the approval: the sheet keeps what the concept recorded.
+        let rename = catalog::Change {
+            name: Some("Renamed"),
+            retire: true,
+            ..catalog::Change::default()
+        };
+        catalog::set(&root, "K1", &rename).unwrap();
+        let out = export(&root, &["R1-01", "R1-02"]).unwrap();
+        let md = fsx::read_string(&out.join("R1-01/design.md")).unwrap();
+        for want in [
+            "## Components from the catalogue\n\n| Item | Name | Kind | Material | Size (mm) | Quantity | Use | Photo |\n|---|---|---|---|---|---|---|---|\n",
+            "| K1 | Silver \\| spacer | bead | silver 925 | 4 | 2 | either side of the stone | [K1.png](components/K1.png) |\n",
+            "| K2 | Lobster clasp | clasp | silver 925 | 12 × 6 | 1 | — | — |\n\n",
+            "## Custom work (to be made for this design)\n\n- Silver bezel 20 x 15 mm\n",
+        ] {
+            assert!(md.contains(want), "{want:?} in\n{md}");
+        }
+        assert_eq!(
+            md.matches("\n| K").count(),
+            2,
+            "an entry without an item id is left out"
+        );
+        assert!(!md.contains("Renamed") && !md.contains("not an item"));
+        assert_eq!(names(&out.join("R1-01/components")), ["K1.png"]);
+        assert_eq!(
+            fsx::read(&out.join("R1-01/components/K1.png")).unwrap(),
+            fsx::read(&root.join("bead.png")).unwrap()
+        );
+        let none = fsx::read_string(&out.join("R1-02/design.md")).unwrap();
+        assert!(none.contains("## Components from the catalogue\n\nNo catalogue components were recorded for this design.\n"));
+        assert!(none.contains("## Custom work (to be made for this design)\n\nNone recorded.\n"));
+        assert!(!out.join("R1-02/components").exists());
+
+        // A photo that is gone, then a catalogue that cannot be read: the export still succeeds.
+        std::fs::remove_file(root.join("catalog/photos/K1.png")).unwrap();
+        let out = export(&root, &["R1-01"]).unwrap();
+        let md = fsx::read_string(&out.join("R1-01/design.md")).unwrap();
+        assert!(
+            md.contains("| either side of the stone | no longer in the catalogue |"),
+            "{md}"
+        );
+        assert!(!out.join("R1-01/components").exists());
+        std::fs::write(root.join("catalog/index.json"), "{ damaged").unwrap();
+        let out = export(&root, &["R1-01"]).unwrap();
+        let md = fsx::read_string(&out.join("R1-01/design.md")).unwrap();
+        assert!(md.contains("| K1 | Silver \\| spacer | bead |"), "{md}");
+    }
+
+    #[test]
+    fn a_vietnamese_sheet_lists_components_in_vietnamese() {
+        let (root, dir) = setup("export-components-vi", "vi");
+        with_components(&root, &dir);
+        let out = export(&root, &["R1-01", "R1-02"]).unwrap();
+        let md = fsx::read_string(&out.join("R1-01/design.md")).unwrap();
+        for want in [
+            "## Linh kiện có sẵn trong danh mục\n\n| Mã | Tên | Loại | Chất liệu | Kích thước (mm) | Số lượng | Dùng cho | Ảnh |",
+            "| K1 | Silver \\| spacer | hạt | silver 925 | 4 | 2 |",
+            "| K2 | Lobster clasp | khóa |",
+            "## Phần phải làm riêng cho thiết kế này\n\n- Silver bezel 20 x 15 mm",
+        ] {
+            assert!(md.contains(want), "{want:?} in\n{md}");
+        }
+        let none = fsx::read_string(&out.join("R1-02/design.md")).unwrap();
+        assert!(none.contains("Thiết kế này chưa ghi linh kiện nào từ danh mục."));
+        assert!(none.contains("Chưa ghi phần nào."));
     }
 
     #[test]

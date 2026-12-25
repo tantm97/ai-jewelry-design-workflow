@@ -2,6 +2,7 @@
 
 mod assets;
 mod browser;
+mod catalog;
 mod clock;
 mod concepts;
 mod error;
@@ -47,6 +48,10 @@ enum Cmd {
     /// Add source images (stone photos and references).
     #[command(subcommand)]
     Source(SourceCmd),
+    /// The maker's components (mounts, beads, charms, clasps, cords, chains, findings), shared by
+    /// every project of the projects folder.
+    #[command(subcommand)]
+    Catalog(CatalogCmd),
     /// Start a design round.
     #[command(subcommand)]
     Round(RoundCmd),
@@ -210,6 +215,58 @@ enum SourceCmd {
         #[arg(long)]
         note: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum CatalogCmd {
+    /// Record a component the maker has. Prints it with its id (K1, K2, ...).
+    Add {
+        /// mount, bead, charm, clasp, cord, chain, finding or other
+        #[arg(long)]
+        kind: String,
+        /// What it is, in the maker's words (at most 120 characters).
+        #[arg(long)]
+        name: String,
+        /// What it is made of, e.g. "silver 925" (at most 60 characters).
+        #[arg(long, default_value = "")]
+        material: String,
+        /// Size in mm: D (a round item, e.g. 4), LxW or LxWxH.
+        #[arg(long, value_name = "D|LxW|LxWxH")]
+        size: Option<String>,
+        /// A photo of the component (PNG, JPEG or WebP), stored unchanged.
+        #[arg(long)]
+        photo: Option<PathBuf>,
+        /// A note kept with the item (at most 500 characters).
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// List the components in use.
+    List {
+        /// Only this kind.
+        #[arg(long)]
+        kind: Option<String>,
+        /// Retired items too.
+        #[arg(long)]
+        all: bool,
+    },
+    Show {
+        /// The item, e.g. K3.
+        id: String,
+    },
+    /// Change an item's description. Concepts already added keep the description they were added with.
+    Set {
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        material: Option<String>,
+        #[arg(long, value_name = "D|LxW|LxWxH")]
+        size: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Mark an item as no longer available. It is never deleted and its id is never used again.
+    Retire { id: String },
 }
 
 #[derive(Subcommand)]
@@ -472,6 +529,76 @@ fn run(cli: Cli) -> Result<()> {
             let s = sources::set(&dir, &source, &change)?;
             print(&source_json(&dir, &s)?);
         }
+        Cmd::Catalog(CatalogCmd::Add {
+            kind,
+            name,
+            material,
+            size,
+            photo,
+            note,
+        }) => {
+            let item = catalog::add(
+                &root,
+                &catalog::New {
+                    kind: &kind,
+                    name: &name,
+                    material: &material,
+                    size: size.as_deref(),
+                    photo: photo.as_deref(),
+                    note: &note,
+                },
+            )?;
+            print(&item_json(&root, &item)?);
+        }
+        Cmd::Catalog(CatalogCmd::List { kind, all }) => {
+            if let Some(k) = kind.as_deref().filter(|k| !catalog::KINDS.contains(k)) {
+                return Err(JdwError::new(format!("unknown kind {k:?}"))
+                    .hint(format!("kinds: {}", catalog::KINDS.join(", "))));
+            }
+            let items = catalog::load(&root)?
+                .items
+                .iter()
+                .filter(|i| all || !i.retired)
+                .filter(|i| kind.as_deref().is_none_or(|k| i.kind == k))
+                .map(|i| item_json(&root, i))
+                .collect::<Result<Vec<Value>>>()?;
+            let mut out = json!({ "folder": root.join(catalog::FOLDER), "items": items });
+            if items.is_empty() && kind.is_none() {
+                out["hint"] = json!("no components yet: add what the maker has with `jdw catalog add --kind bead --name \"...\" --material \"...\" --size 4 [--photo file]`");
+            }
+            print(&out);
+        }
+        Cmd::Catalog(CatalogCmd::Show { id }) => {
+            let index = catalog::load(&root)?;
+            let item = index.find(&id).ok_or_else(|| {
+                JdwError::new(format!("no catalogue item {id}"))
+                    .hint("list the items with `jdw catalog list --all`")
+            })?;
+            print(&item_json(&root, item)?);
+        }
+        Cmd::Catalog(CatalogCmd::Set {
+            id,
+            name,
+            material,
+            size,
+            note,
+        }) => {
+            let change = catalog::Change {
+                name: name.as_deref(),
+                material: material.as_deref(),
+                size: size.as_deref(),
+                note: note.as_deref(),
+                retire: false,
+            };
+            print(&item_json(&root, &catalog::set(&root, &id, &change)?)?);
+        }
+        Cmd::Catalog(CatalogCmd::Retire { id }) => {
+            let change = catalog::Change {
+                retire: true,
+                ..catalog::Change::default()
+            };
+            print(&item_json(&root, &catalog::set(&root, &id, &change)?)?);
+        }
         Cmd::Round(RoundCmd::New {
             project: id,
             request,
@@ -630,6 +757,15 @@ fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
+/// A catalogue item as the catalogue commands print it: the record and the full path of its photo.
+fn item_json(root: &Path, item: &catalog::Item) -> Result<Value> {
+    let mut v = serde_json::to_value(item)?;
+    if let Some(p) = catalog::photo_path(root, item) {
+        v["photo_path"] = json!(p);
+    }
+    Ok(v)
+}
+
 /// A source as the source commands print it: the record without the outline, with full paths.
 fn source_json(dir: &Path, s: &sources::Source) -> Result<Value> {
     let mut v = serde_json::to_value(s)?;
@@ -725,6 +861,18 @@ mod tests {
         assert!(add.contains("--size-assumed"));
         assert!(help(&["source", "set"]).contains("--size-measured"));
         assert!(help(&["feedback"]).contains("--last"));
+        let add = help(&["catalog", "add"]);
+        for opt in [
+            "--kind",
+            "--name",
+            "--material",
+            "--size",
+            "--photo",
+            "--note",
+        ] {
+            assert!(add.contains(opt), "{opt} in\n{add}");
+        }
+        assert!(help(&["catalog", "list"]).contains("--all"));
     }
 
     #[test]
@@ -771,5 +919,13 @@ mod tests {
         ]));
         assert!(!parse(&["decide", "p"]));
         assert!(!parse(&["feedback", "p", "--last", "--mark-delivered"]));
+        assert!(parse(&[
+            "catalog", "add", "--kind", "bead", "--name", "Spacer", "--size", "4"
+        ]));
+        assert!(!parse(&["catalog", "add", "--name", "Spacer"]));
+        assert!(parse(&["catalog", "list", "--kind", "bead", "--all"]));
+        assert!(parse(&["catalog", "set", "K1", "--note", "x"]));
+        assert!(parse(&["catalog", "retire", "K1"]));
+        assert!(parse(&["catalog", "show", "K1"]));
     }
 }

@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const VIEWS: [&str; 5] = ["front", "three-quarter", "side", "back", "top"];
+pub const VIEWS: [&str; 6] = ["front", "three-quarter", "side", "back", "top", "whole"];
 
 pub struct Request<'a> {
     pub round: Option<u32>,
@@ -387,6 +387,29 @@ fn record_preview(dir: &Path, draft: &Value, result: &Value) -> Result<()> {
 mod tests {
     use super::*;
     use crate::project::tests::temp_root;
+
+    #[test]
+    fn the_views_are_the_ones_the_renderer_draws() {
+        let v: Value =
+            serde_json::from_slice(&crate::assets::get("renderer/parts.json").unwrap()).unwrap();
+        let listed: Vec<&str> = v["views"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(listed, VIEWS);
+        assert!(VIEWS.contains(&"whole"));
+        let root = temp_root("render-view");
+        project::create(&root, "R", "en", None).unwrap();
+        let err = preview(&root, "r", &[], &["entire".to_string()], 640).unwrap_err();
+        let text = format!("{err:?}");
+        assert!(
+            text.contains("entire")
+                && text.contains("front, three-quarter, side, back, top, whole"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn problems_are_counted_apart_from_failures() {

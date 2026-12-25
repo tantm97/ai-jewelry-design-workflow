@@ -1,5 +1,6 @@
 //! Design projects: jewelry-projects/<id>/ with project.json, events.jsonl, sources/, rounds/, exports/.
 
+use crate::catalog;
 use crate::clock;
 use crate::error::{fail, JdwError, Result};
 use crate::fsx;
@@ -71,6 +72,12 @@ pub fn create(
         None => ids::slugify(title),
     };
     ids::check_project_id(&id)?;
+    if id == catalog::FOLDER {
+        return Err(JdwError::new(format!(
+            "the project id {id} is reserved for the component catalogue"
+        ))
+        .hint("pass another id with --id"));
+    }
     let dir = root.join(&id);
     if dir.exists() {
         return Err(JdwError::new(format!("project {id} already exists"))
@@ -123,7 +130,7 @@ pub fn list(root: &Path) -> Result<Vec<Project>> {
     };
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
-        if ids::valid_project_id(&name) {
+        if ids::valid_project_id(&name) && name != catalog::FOLDER {
             if let Ok((_, p)) = open(root, &name) {
                 out.push(p);
             }
@@ -365,6 +372,20 @@ pub mod tests {
         std::fs::create_dir_all(&d).unwrap();
         CLEANUP.with(|c| c.borrow_mut().0.push(d.clone()));
         d
+    }
+
+    #[test]
+    fn the_catalogue_folder_is_not_a_project() {
+        let root = temp_root("project-reserved");
+        for (title, id) in [("Catalog", Some("catalog")), ("Catalog", None)] {
+            let e = create(&root, title, "en", id).unwrap_err();
+            assert!(e.message.contains("reserved"), "{}", e.message);
+        }
+        assert!(!root.join("catalog").exists());
+        create(&root, "Lotus", "en", None).unwrap();
+        catalog::add(&root, &catalog::tests::bead("Spacer")).unwrap();
+        let listed: Vec<String> = list(&root).unwrap().into_iter().map(|p| p.id).collect();
+        assert_eq!(listed, ["lotus"]);
     }
 
     #[test]

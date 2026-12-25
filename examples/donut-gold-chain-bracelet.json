@@ -17,7 +17,8 @@
   ],
   "complexity": "low",
   "manufacturing": [
-    "0.6 mm wire loops closed after threading; jump rings join the beads to the chain."
+    "0.6 mm wire loops closed after threading; jump rings join the beads to the chain.",
+    "Closed under the wrist by a lobster clasp; wrist 176 mm (inner 56)."
   ],
   "limitations": [
     "The clasp is outside the view."
@@ -46,7 +47,8 @@
       },
       {
         "type": "chain-band",
-        "link": 1.6
+        "link": 1.6,
+        "closure": "clasp"
       }
     ]
   },

@@ -16,7 +16,7 @@
   ],
   "complexity": "low",
   "manufacturing": [
-    "Cord 1.6 mm; knots wrapped with the same cord; sliding knot at the back (outside the frame)."
+    "Cord 1.6 mm, 600 mm worn length; knots wrapped with the same cord; double sliding knot at the back to adjust the length."
   ],
   "limitations": [],
   "preservation": "creative",
@@ -36,7 +36,8 @@
         "type": "cord-loop",
         "color": "black",
         "thickness": 1.6,
-        "wraps": 2
+        "wraps": 2,
+        "length": 600
       }
     ]
   },

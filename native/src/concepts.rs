@@ -3,6 +3,7 @@
 //! envelope: fields, layout, known part types, ids, stone references, numbers and materials.
 
 use crate::assets;
+use crate::catalog as stock;
 use crate::clock;
 use crate::error::{fail, JdwError, Result};
 use crate::fsx;
@@ -139,9 +140,11 @@ pub struct Catalog {
     stone_parts: BTreeSet<String>,
     metals: Vec<String>,
     stones: Vec<String>,
+    cords: Vec<String>,
 }
 
-const CORD_COLOURS: [&str; 6] = ["red", "black", "brown", "gold", "green", "white"];
+/// Parts that are a strap round the neck: a new one states its worn length.
+const STRAPS: [&str; 4] = ["cord", "cord-loop", "chain", "chain-through"];
 
 pub fn catalog() -> Result<Catalog> {
     let v: Value = serde_json::from_slice(&assets::get("renderer/parts.json")?)?;
@@ -166,6 +169,14 @@ pub fn catalog() -> Result<Catalog> {
             .collect(),
         metals: strings("metals"),
         stones: strings("stones"),
+        cords: v["cords"]["colours"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default(),
     })
 }
 
@@ -203,9 +214,22 @@ fn check_numbers(v: &Value, path: &str, errors: &mut Vec<String>) {
             .iter()
             .enumerate()
             .for_each(|(i, x)| check_numbers(x, &format!("{path}[{i}]"), errors)),
-        Value::Object(o) => o
-            .iter()
-            .for_each(|(k, x)| check_numbers(x, &format!("{path}.{k}"), errors)),
+        Value::Object(o) => {
+            // A strap's worn length is the one measure longer than the piece itself.
+            let strap = o
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| STRAPS.contains(&t));
+            for (k, x) in o {
+                if strap && k == "length" && x.is_number() {
+                    if !x.as_f64().is_some_and(|f| (350.0..=900.0).contains(&f)) {
+                        errors.push(format!("{path}.length: a worn length is 350 to 900 mm"));
+                    }
+                } else {
+                    check_numbers(x, &format!("{path}.{k}"), errors);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -221,7 +245,7 @@ fn check_material(
         Value::String(s) => {
             let cord = s
                 .strip_prefix("cord-")
-                .is_some_and(|c| CORD_COLOURS.contains(&c));
+                .is_some_and(|c| cat.cords.iter().any(|x| x == c));
             if !cat.metals.contains(s) && !cat.stones.contains(s) && !cord {
                 errors.push(format!(
                     "{path}: unknown material {s:?}; metals: {}; stones: {}",
@@ -279,6 +303,7 @@ pub fn validate(
         "features",
         "manufacturing",
         "limitations",
+        "custom_work",
     ] {
         list_field(c, key, &mut errors);
     }
@@ -338,6 +363,7 @@ pub fn validate(
     let mut ids_seen = BTreeSet::new();
     let mut stones_seen = BTreeSet::new();
     let mut photo_stone = false;
+    let mut straps = 0;
     for (i, p) in parts.iter().enumerate() {
         let path = format!("model.parts[{i}]");
         let Some(po) = p.as_object() else {
@@ -352,6 +378,14 @@ pub fn validate(
             ));
         }
         photo_stone |= cat.stone_parts.contains(ty) && uses_photo(p);
+        if STRAPS.contains(&ty) {
+            straps += 1;
+            if !po.get("length").is_some_and(Value::is_number) {
+                errors.push(format!(
+                    "{path}: a strap needs \"length\" (worn length in mm, 350 to 900)"
+                ));
+            }
+        }
         if let Some(id) = po.get("id") {
             match id.as_str() {
                 Some(s) if !s.is_empty() && s.len() <= 40 && ids_seen.insert(s.to_string()) => {
@@ -375,6 +409,13 @@ pub fn validate(
             }
         }
         check_numbers(p, &path, &mut errors);
+    }
+    // The chain a necklace layout would add by itself has no length: the craftsman could not cut it.
+    if model.get("layout").and_then(Value::as_str) == Some("necklace") && straps == 0 {
+        errors.push(
+            "model.parts: a necklace needs a chain or cord part with a \"length\" (worn length in mm, 350 to 900)"
+                .to_string(),
+        );
     }
     // A simulated stone is never labelled as the user's own.
     if c.get("preservation").and_then(Value::as_str) == Some("strict") && !photo_stone {
@@ -402,6 +443,93 @@ fn default_preservation(concept: &Value, cat: &Catalog) -> &'static str {
     } else {
         "creative"
     }
+}
+
+/// Most components a card lists.
+const MAX_COMPONENTS: usize = 40;
+const MAX_USE: usize = 200;
+
+/// The catalogue a card's components are checked against: read only when the card names some, so
+/// a damaged catalogue does not stop a card that uses none. The catalogue is beside the project.
+fn stock_for(dir: &Path, concept: &Value) -> Result<stock::Index> {
+    match (concept.get("components"), dir.parent()) {
+        (Some(_), Some(root)) => stock::load(root),
+        _ => Ok(stock::Index::default()),
+    }
+}
+
+/// Checks a card's `components` against the catalogue: each names an item in use.
+pub fn check_components(concept: &Value, items: &stock::Index) -> Vec<String> {
+    let mut errors = Vec::new();
+    let list = match concept.get("components") {
+        None => return errors,
+        Some(Value::Array(a)) if a.len() <= MAX_COMPONENTS => a,
+        Some(_) => {
+            return vec![format!(
+                "components: a list of at most {MAX_COMPONENTS} catalogue items is required"
+            )]
+        }
+    };
+    for (i, entry) in list.iter().enumerate() {
+        let at = format!("components[{i}]");
+        let Some(o) = entry.as_object() else {
+            errors.push(format!(
+                "{at}: an object like {{ \"item\": \"K3\", \"quantity\": 2, \"use\": \"...\" }} is required"
+            ));
+            continue;
+        };
+        match o.get("item").and_then(Value::as_str) {
+            Some(id) if stock::parse_item_id(id).is_some() => match items.find(id) {
+                None => errors.push(format!("{at}: no catalogue item {id}")),
+                Some(item) if item.retired => errors.push(format!(
+                    "{at}: {id} is retired (no longer available); use another item or list the part under custom_work"
+                )),
+                Some(_) => {}
+            },
+            _ => errors.push(format!("{at}: item must be a catalogue id like K3")),
+        }
+        if let Some(q) = o.get("quantity") {
+            if !q.as_u64().is_some_and(|n| (1..=99).contains(&n)) {
+                errors.push(format!("{at}: quantity is a whole number from 1 to 99"));
+            }
+        }
+        if let Some(u) = o.get("use") {
+            if !u.as_str().is_some_and(|s| s.chars().count() <= MAX_USE) {
+                errors.push(format!(
+                    "{at}: use is a text of at most {MAX_USE} characters"
+                ));
+            }
+        }
+    }
+    errors
+}
+
+/// The card with each component described as the catalogue describes it now (name, kind, material,
+/// size): the stored concept does not change when the catalogue does. Only for a card that passed
+/// `check_components`.
+fn with_snapshot(concept: &Value, items: &stock::Index) -> Value {
+    let mut v = concept.clone();
+    let Some(list) = v.get_mut("components").and_then(Value::as_array_mut) else {
+        return v;
+    };
+    for entry in list.iter_mut() {
+        let Some(item) = entry["item"].as_str().and_then(|id| items.find(id)) else {
+            continue;
+        };
+        let mut snap = json!({
+            "item": item.id,
+            "quantity": entry["quantity"].as_u64().unwrap_or(1),
+            "name": item.name,
+            "kind": item.kind,
+            "material": item.material,
+            "size_mm": item.size_mm,
+        });
+        if let Some(u) = entry["use"].as_str().filter(|u| !u.trim().is_empty()) {
+            snap["use"] = json!(u.trim());
+        }
+        *entry = snap;
+    }
+    v
 }
 
 /// The concept as it is stored, without what `add` assigns: the defaults filled in, no id, round
@@ -463,12 +591,16 @@ fn stone_source_ids(dir: &Path) -> Result<BTreeSet<String>> {
 pub fn check_file(dir: &Path, f: &Path) -> Result<Value> {
     let v: Value = serde_json::from_str(&fsx::read_string(f)?)
         .map_err(|e| JdwError::new(format!("{}: invalid JSON: {e}", f.display())))?;
-    let errs = validate(
+    let mut errs = validate(
         &v,
         &catalog()?,
         &stone_source_ids(dir)?,
         &known_concepts(dir),
     );
+    match stock_for(dir, &v) {
+        Ok(items) => errs.extend(check_components(&v, &items)),
+        Err(e) => errs.push(format!("components: {}", e.message)),
+    }
     if errs.is_empty() {
         Ok(v)
     } else {
@@ -514,6 +646,13 @@ fn add_with(dir: &Path, round_n: u32, files: &[PathBuf], write: Writer) -> Resul
         match serde_json::from_str::<Value>(&text) {
             Ok(v) => {
                 let mut errs = validate(&v, &cat, &stones, &known);
+                let items = stock_for(dir, &v).unwrap_or_else(|e| {
+                    errs.push(format!("components: {}", e.message));
+                    stock::Index::default()
+                });
+                errs.extend(check_components(&v, &items));
+                // From here the card carries its components as the catalogue describes them now.
+                let v = with_snapshot(&v, &items);
                 if errs.is_empty() {
                     match checked(dir, &v) {
                         Ok(list) => errs.extend(list),
@@ -657,6 +796,71 @@ mod tests {
     }
 
     #[test]
+    fn a_new_strap_states_its_length_and_cord_colours_come_from_the_catalogue() {
+        let cat = catalog().unwrap();
+        let none = BTreeSet::new();
+        let necklace = |strap: Value| {
+            let mut v = good();
+            v["model"] = json!({ "layout": "necklace", "parts": [
+                { "id": "d", "type": "donut", "outer": 25, "inner": 6, "material": "jade-icy" }, strap
+            ]});
+            v
+        };
+        let errs = validate(
+            &necklace(json!({ "type": "chain-through" })),
+            &cat,
+            &none,
+            &none,
+        );
+        assert_eq!(
+            errs,
+            ["model.parts[1]: a strap needs \"length\" (worn length in mm, 350 to 900)"]
+        );
+        for strap in ["cord", "cord-loop", "chain", "chain-through"] {
+            let ok = necklace(json!({ "type": strap, "length": 600 }));
+            assert_eq!(validate(&ok, &cat, &none, &none), Vec::<String>::new());
+            let long = necklace(json!({ "type": strap, "length": 1200 }));
+            assert_eq!(
+                validate(&long, &cat, &none, &none),
+                ["model.parts[1].length: a worn length is 350 to 900 mm"]
+            );
+            let text = necklace(json!({ "type": strap, "length": "600" }));
+            assert_eq!(validate(&text, &cat, &none, &none).len(), 1, "{strap}");
+        }
+        // The chain the layout would add has no length either.
+        let mut bare = good();
+        bare["model"]["layout"] = json!("necklace");
+        let errs = validate(&bare, &cat, &none, &none);
+        assert!(errs.len() == 1 && errs[0].contains("a necklace needs a chain or cord part"));
+        // A pendant without a strap is a pendant.
+        assert!(validate(&good(), &cat, &none, &none).is_empty());
+
+        let thread = |m: &str| {
+            let mut v = good();
+            v["model"] = json!({ "layout": "bracelet", "parts": [
+                { "id": "d", "type": "donut", "outer": 14, "inner": 4 },
+                { "type": "bracelet-thread", "material": m }
+            ]});
+            validate(&v, &cat, &none, &none)
+        };
+        assert!(thread("cord-navy").is_empty());
+        assert!(thread("steel-316l").is_empty());
+        assert!(thread("cord-lime").iter().any(|e| e.contains("cord-lime")));
+    }
+
+    #[test]
+    fn a_concept_stored_before_straps_had_lengths_still_loads() {
+        let root = temp_root("concept-old-strap");
+        let (dir, _) = project::create(&root, "Old", "en", None).unwrap();
+        let mut old = good();
+        old["model"]["layout"] = json!("necklace");
+        let path = ids::concept_path(&dir, "R1-01").unwrap();
+        fsx::create_dir(path.parent().unwrap()).unwrap();
+        fsx::write_json(&path, &old).unwrap();
+        assert_eq!(load(&dir, "R1-01").unwrap(), old);
+    }
+
+    #[test]
     fn validation() {
         let cat = catalog().unwrap();
         let none = BTreeSet::new();
@@ -708,6 +912,164 @@ mod tests {
         let (dir, _) = project::create(&root, "C", "en", None).unwrap();
         project::new_round(&dir, "", None).unwrap();
         (root, dir)
+    }
+
+    /// A previewed draft named `name` with the given `components` and `custom_work`.
+    fn draft_with(
+        root: &Path,
+        dir: &Path,
+        name: &str,
+        components: Value,
+        custom: Value,
+    ) -> PathBuf {
+        let mut v = good();
+        v["name"] = json!(name);
+        v["components"] = components;
+        v["custom_work"] = custom;
+        record_check(dir, &v, &[], &[]).unwrap();
+        let f = root.join(format!("{name}.json"));
+        std::fs::write(&f, v.to_string()).unwrap();
+        f
+    }
+
+    #[test]
+    fn components_must_be_catalogue_items_in_use() {
+        let (root, dir) = project_with_round("concept-components");
+        stock::add(&root, &stock::tests::bead("Silver round spacer")).unwrap();
+        stock::add(&root, &stock::tests::bead("Old bead")).unwrap();
+        let retire = stock::Change {
+            retire: true,
+            ..stock::Change::default()
+        };
+        stock::set(&root, "K2", &retire).unwrap();
+        let cases = [
+            (
+                json!([{ "item": "K9" }]),
+                "components[0]: no catalogue item K9",
+            ),
+            (
+                json!([{ "item": "K1" }, { "item": "K2" }]),
+                "components[1]: K2 is retired",
+            ),
+            (
+                json!([{ "item": "../K1" }]),
+                "components[0]: item must be a catalogue id like K3",
+            ),
+            (
+                json!([{ "quantity": 2 }]),
+                "components[0]: item must be a catalogue id like K3",
+            ),
+            (
+                json!([{ "item": "K1", "quantity": 0 }]),
+                "components[0]: quantity is a whole number from 1 to 99",
+            ),
+            (
+                json!([{ "item": "K1", "quantity": 1.5 }]),
+                "components[0]: quantity",
+            ),
+            (
+                json!([{ "item": "K1", "use": "x".repeat(201) }]),
+                "components[0]: use is a text",
+            ),
+            (json!(["K1"]), "components[0]: an object like"),
+            (json!({ "item": "K1" }), "components: a list of at most 40"),
+            (
+                json!(vec![json!({ "item": "K1" }); 41]),
+                "components: a list of at most 40",
+            ),
+        ];
+        for (i, (components, message)) in cases.iter().enumerate() {
+            let f = draft_with(
+                &root,
+                &dir,
+                &format!("Bad {i}"),
+                components.clone(),
+                json!([]),
+            );
+            for e in [
+                add(&dir, 1, std::slice::from_ref(&f)).unwrap_err(),
+                check_file(&dir, &f).unwrap_err(),
+            ] {
+                assert!(e.message.contains(message), "{message}: {}", e.message);
+            }
+        }
+        let f = draft_with(&root, &dir, "Custom", json!([]), json!("a bezel"));
+        let e = add(&dir, 1, &[f]).unwrap_err();
+        assert!(
+            e.message.contains("custom_work: a list of texts"),
+            "{}",
+            e.message
+        );
+        assert!(
+            project::load_round(&dir, 1).unwrap().concepts.is_empty(),
+            "nothing was added"
+        );
+    }
+
+    #[test]
+    fn a_concept_keeps_its_components_as_they_were_when_it_was_added() {
+        let (root, dir) = project_with_round("concept-snapshot");
+        stock::add(&root, &stock::tests::bead("Silver round spacer")).unwrap();
+        let components = json!([{ "item": "K1", "quantity": 2, "use": " either side of the stone " }, { "item": "K1" }]);
+        let f = draft_with(
+            &root,
+            &dir,
+            "Beaded",
+            components,
+            json!(["silver bezel 20 x 15 mm"]),
+        );
+        assert!(check_file(&dir, &f).is_ok());
+        assert_eq!(
+            add(&dir, 1, std::slice::from_ref(&f)).unwrap(),
+            vec!["R1-01"]
+        );
+        let stored = load(&dir, "R1-01").unwrap();
+        assert_eq!(
+            stored["components"],
+            json!([
+                { "item": "K1", "quantity": 2, "use": "either side of the stone", "name": "Silver round spacer",
+                  "kind": "bead", "material": "silver 925", "size_mm": [4.0, 4.0, 4.0] },
+                { "item": "K1", "quantity": 1, "name": "Silver round spacer",
+                  "kind": "bead", "material": "silver 925", "size_mm": [4.0, 4.0, 4.0] }
+            ])
+        );
+        assert_eq!(stored["custom_work"], json!(["silver bezel 20 x 15 mm"]));
+        // The same draft again is the same design.
+        let e = add(&dir, 1, std::slice::from_ref(&f)).unwrap_err();
+        assert!(e.message.contains("identical to R1-01"), "{}", e.message);
+        // The catalogue changes; the stored concept does not.
+        let path = ids::concept_path(&dir, "R1-01").unwrap();
+        let before = fsx::read(&path).unwrap();
+        let hash = project::concept_hash(&dir, "R1-01").unwrap();
+        let rename = stock::Change {
+            name: Some("Renamed"),
+            ..stock::Change::default()
+        };
+        stock::set(&root, "K1", &rename).unwrap();
+        let retire = stock::Change {
+            retire: true,
+            ..stock::Change::default()
+        };
+        stock::set(&root, "K1", &retire).unwrap();
+        assert_eq!(fsx::read(&path).unwrap(), before);
+        assert_eq!(project::concept_hash(&dir, "R1-01").unwrap(), hash);
+    }
+
+    #[test]
+    fn a_card_without_components_does_not_read_the_catalogue() {
+        let (root, dir) = project_with_round("concept-no-components");
+        fsx::write_atomic(&root.join("catalog").join("index.json"), b"{ damaged").unwrap();
+        let plain = draft(&root, &dir, "Plain");
+        assert_eq!(add(&dir, 1, &[plain]).unwrap(), vec!["R1-01"]);
+        let stored = load(&dir, "R1-01").unwrap();
+        assert!(stored.get("components").is_none() && stored.get("custom_work").is_none());
+        let f = draft_with(&root, &dir, "Uses", json!([{ "item": "K1" }]), json!([]));
+        let e = add(&dir, 1, &[f]).unwrap_err();
+        assert!(
+            e.message.contains("components:") && e.message.contains("index.json"),
+            "{}",
+            e.message
+        );
     }
 
     #[test]

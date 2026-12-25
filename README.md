@@ -55,8 +55,9 @@ export the design package (in your language, with the stone data and your decisi
 
 Every concept is a complete piece (chain, cord or band included) whose parts all touch: a part that
 would float is caught before you see it. A stone with a hole (donut, bi, bead) is threaded: a chain
-through the hole, a cord in a lark's head with wrapped knots, or a bracelet cord or wire to gold
-spacer beads.
+through the hole, a cord in a lark's head with knots and beads, or a bracelet cord or wire to gold
+spacer beads. A cord or chain has its worn length and its closure (a sliding knot, a clasp), in gold,
+silver, platinum or stainless steel; the `whole` view shows the piece with its closure.
 
 **Showcase images.** For the designs you pick, Claude can make path-traced product photos on your
 machine: studio, blue or warm bokeh, suede surface, or on a wrist (bracelets). About 2 minutes per
@@ -64,6 +65,11 @@ image at 1200 px on an Apple M1 Pro; they appear in the gallery and in the expor
 keeps the photo's own pixels. Ask in the chat, or open a design in the gallery, pick scenes under
 **Product photos** (up to 8 images at a time), press **Send to Claude** and type anything in Claude Code.
 The gallery shows which images are waiting, being rendered, done or failed, and adds them as they finish.
+
+**Your components.** Tell Claude what the workshop has (mounts, spacer beads, charms, clasps, cords,
+chains), with sizes and a photo if you like: Claude records them with `jdw catalog add`, shared by all
+your projects. Designs then use those parts where they fit and say which parts must be made specially;
+the exported design sheet lists both for the craftsman, with the component photos.
 
 **Stone photos.** Everyday photos work: a stone in your hand, or one of several on paper. Claude points
 at the stone, `jdw` finds its exact edge in the photo, and Claude checks the outline before using it.
@@ -95,6 +101,7 @@ approximated.
 ## Projects on disk
 
 ```
+jewelry-projects/catalog/         your components: index.json and photos/ (shared by all projects)
 jewelry-projects/<project>/
   project.json, events.jsonl      project and its full history
   sources/                        your original images (unchanged) and stone cut-outs

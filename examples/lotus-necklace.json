@@ -18,7 +18,8 @@
   "complexity": "medium",
   "manufacturing": [
     "Petals cast as one piece with the bezel cup.",
-    "Closed bezel protects the cabochon girdle."
+    "Closed bezel protects the cabochon girdle.",
+    "Chain 450 mm with a lobster clasp."
   ],
   "limitations": [
     "Petal curvature is approximate."
@@ -60,7 +61,8 @@
       {
         "type": "chain",
         "style": "cable",
-        "link": 1.6
+        "link": 1.6,
+        "length": 450
       }
     ]
   },

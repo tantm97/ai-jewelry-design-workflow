@@ -16,7 +16,8 @@
   ],
   "complexity": "low",
   "manufacturing": [
-    "The chain's clasp end passes through the hole; the stone slides freely."
+    "The chain's clasp end passes through the hole; the stone slides freely.",
+    "Chain 450 mm with a lobster clasp."
   ],
   "limitations": [
     "The clasp is outside the frame."
@@ -37,7 +38,9 @@
       },
       {
         "type": "chain-through",
-        "link": 1.2
+        "link": 1.2,
+        "length": 450,
+        "closure": "clasp"
       }
     ]
   },

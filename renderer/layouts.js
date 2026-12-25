@@ -3,9 +3,17 @@
 import * as THREE from 'three';
 import { tube, bandGeometry } from './geometry.js';
 import { reader, finishPart, THREAD_TYPES } from './parts.js';
-import { holeOf, chainThrough, cordLoop, braceletThread, bandPath, braidedBand, chainLinks, chainRadius, cordStrand, cordTube, hangStrand, resample3, wristTop } from './threads.js';
+import {
+  holeOf, chainThrough, cordLoop, braceletThread, bandPath, braidedBand, chainLinks, chainRadius, cordStrand, cordTube, hangStrand,
+  resample3, wristTop, addClosure, beadGeometry, beadsAlong, claspGroup, claspScale, closeLoop, closureEnds, pathLength, pointAlong,
+  sweptCord, withTail,
+} from './threads.js';
+import catalog from './parts.json' with { type: 'json' };
 import { minDistance } from './check.js';
 import { metalNames } from './materials.js';
+
+// Reach of a clasp either side of its middle (mm at scale 1): see claspGroup.
+const CLASP_SPAN = { left: 4.3, right: 6.5 };
 
 const DEFAULT_FINDINGS = {
   pendant: ['bail'],
@@ -27,6 +35,7 @@ const VIEWS = {
     side: { dir: [1, 0.05, 0], up: [0, 1, 0] },
     back: { dir: [0, 0, -1], up: [0, 1, 0] },
     top: { dir: [0, 1, 0.2], up: [0, 0, -1] },
+    whole: { dir: [0, 0, 1], up: [0, 1, 0] },
   },
   // The loop of a band lies in the YZ plane (the finger or wrist runs along X). `front` looks at the
   // stone from its long side, low and a little along the band, so that the loop reads as an open ring;
@@ -37,6 +46,7 @@ const VIEWS = {
     side: { dir: [1, 0.08, 0.02], up: [0, 1, 0] },
     back: { dir: [0, -1, 0.15], up: [1, 0, 0] },
     top: { dir: [0, 1, 0.12], up: [1, 0, 0] },
+    whole: { dir: [0.85, 0.6, 0.75], up: [0, 1, 0] },
   },
 };
 
@@ -62,9 +72,12 @@ export function frameOf(root, { whole = false } = {}) {
   return box;
 }
 
-/** Draft views that show a bracelet or bangle whole, band included; the others show the stone close up. */
+/**
+ * Draft views that show the piece whole: `whole` for every layout (strap and closure included), and
+ * the three-quarter and side views of a bracelet or bangle. The others show the stone close up.
+ */
 export function framesWhole(layout, view) {
-  return ['bracelet', 'bangle'].includes(layout) && ['three-quarter', 'side'].includes(view);
+  return view === 'whole' || (['bracelet', 'bangle'].includes(layout) && ['three-quarter', 'side'].includes(view));
 }
 
 /**
@@ -169,35 +182,108 @@ findings['jump-ring'] = (r, ctx, box, out) => {
   return ring;
 };
 
+/** The material of a cord of a colour and kind (satin is the plain cord preset). */
+function cordSpec(color, kind) {
+  return kind === 'satin' ? `cord-${color}` : { cord: color, kind };
+}
+
+/**
+ * A strap's worn length (mm) and closure. Without a length the strap runs out of the picture and a
+ * closure cannot be drawn: asking for one is an error.
+ */
+function strapOf(r, lbl, ctx, closures) {
+  const length = r.num('length', undefined, 350, 900);
+  const given = r.raw('closure') !== undefined;
+  const closure = r.str('closure', closures[0], closures);
+  if (given && length === undefined) ctx.error(`${lbl}: closure needs length (the worn length of the strap in mm)`);
+  return { length, closure };
+}
+
+/** The beads threaded on a cord of this thickness, checked: each { size, shape, on, material }. */
+function beadsOf(r, lbl, ctx, thickness, stem) {
+  const raw = r.raw('beads');
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || raw.length > 12) { ctx.error(`${lbl}: beads must be a list of at most 12 beads`); return []; }
+  return raw.flatMap((b, i) => {
+    const bl = `${lbl}: bead ${i + 1}`;
+    if (!b || typeof b !== 'object' || Array.isArray(b)) { ctx.error(`${bl}: must be { "size": mm, "material": name, "shape": round|barrel|disc, "on": stem|strands }`); return []; }
+    const br = reader(b, bl, ctx.error);
+    const size = br.num('size', 5, 1.5, 20);
+    const shape = br.str('shape', 'round', ['round', 'barrel', 'disc']);
+    const on = br.str('on', stem ? 'stem' : 'strands', stem ? ['stem', 'strands'] : ['strands']);
+    const material = ctx.material(br.raw('material'), ctx.metal);
+    finishPart(b, br, bl, ctx, 'cord bead', ['size', 'material', 'shape', 'on']);
+    // The bore takes the cord with room to spare: both strands on the stem, one on a strand.
+    const need = (on === 'stem' ? 3 : 1.5) * thickness;
+    if (size < need) {
+      ctx.error(`${bl}: ${size} mm is too small for ${on === 'stem' ? `two ${thickness} mm strands` : `a ${thickness} mm cord`} (at least ${need} mm)`);
+      return [];
+    }
+    return [{ size, shape, on, material }];
+  });
+}
+
 findings.chain = (r, ctx, box, out) => {
   const style = r.str('style', 'cable', ['cable', 'rope', 'box']);
   const link = r.num('link', 1.8, 0.5, 12);
+  const strap = strapOf(r, out.label, ctx, ['clasp', 'none']);
   const top = out.hang ?? new THREE.Vector3(0, box.max.y, 0);
   const spread = Math.max(20, box.max.x - box.min.x);
+  const mat = ctx.material(r.raw('material'), ctx.metal);
   const g = new THREE.Group();
-  [-1, 1].forEach((side) => g.add(chainLinks(strandPath(top, spread, side), link, ctx.material(r.raw('material'), ctx.metal), style)));
+  if (strap.length === undefined) {
+    [-1, 1].forEach((side) => g.add(chainLinks(strandPath(top, spread, side), link, mat, style)));
+  } else {
+    const scale = claspScale(link);
+    const ends = closureEnds(strap.closure, scale);
+    const halves = closeLoop([-1, 1].map((side) => ({ strand: strandPath(top, spread, side), side, endX: side < 0 ? ends.left : ends.right })), strap.length - (ends.right - ends.left));
+    halves.forEach((path) => g.add(chainLinks(path, link, mat, style)));
+    const closure = addClosure(g, { kind: strap.closure, left: halves[0].at(-1), right: halves[1].at(-1), scale, material: mat });
+    g.userData.loop = { length: pathLength(halves[0]) + pathLength(halves[1]) + closure.span, closure: closure.at };
+  }
   g.userData.noFrame = true;
   return g;
 };
 
 findings.cord = (r, ctx, box, out) => {
   const thickness = r.num('thickness', 1.5, 0.3, 8);
-  const color = r.str('color', 'red', ['red', 'black', 'brown', 'gold', 'green', 'white']);
+  const color = r.str('color', 'red', catalog.cords.colours);
+  const kind = r.str('kind', 'satin', catalog.cords.kinds);
   const knots = r.int('knots', 2, 0, 8);
+  const strap = strapOf(r, out.label, ctx, ['sliding-knot', 'clasp', 'none']);
+  const beads = beadsOf(r, out.label, ctx, thickness, false);
   const top = out.hang ?? new THREE.Vector3(0, box.max.y, 0);
   const spread = Math.max(20, box.max.x - box.min.x);
-  const mat = ctx.material(`cord-${color}`);
+  const mat = ctx.material(cordSpec(color, kind));
+  const rc = thickness / 2;
+  const ends = strap.length === undefined ? null : closureEnds(strap.closure, claspScale(thickness), rc);
   const g = new THREE.Group();
-  [-1, 1].forEach((side) => {
-    const path = cordStrand(top, side, spread * 0.6);
-    g.add(mesh(cordTube(path, thickness / 2), mat));
-    const curve = new THREE.CatmullRomCurve3(path);
+  const strands = [-1, 1].map((side) => cordStrand(top, side, spread * 0.6));
+  const halves = ends
+    ? closeLoop(strands.map((strand, i) => {
+      const side = i ? 1 : -1;
+      return { strand, side, endX: side < 0 ? ends.left : ends.right, zEnd: top.z + (strap.closure === 'sliding-knot' ? side * rc * 1.02 : 0) };
+    }), strap.length - (ends.right - ends.left))
+    : strands;
+  [-1, 1].forEach((side, i) => {
+    const path = halves[i];
+    if (ends) g.add(mesh(sweptCord(resample3(withTail(path, strap.closure, side), rc * 0.5), rc, new THREE.Vector3(0, 0, 1), 16), mat));
+    else g.add(mesh(cordTube(path, rc), mat));
+    const curve = new THREE.CatmullRomCurve3(strands[i]);
+    const along = curve.getLength();
+    const at = (k) => Math.min(0.9, 0.1 + k * 0.12);
     for (let k = 1; k <= knots; k++) {
       const knot = mesh(new THREE.SphereGeometry(thickness * 1.1, 16, 12), mat);
-      knot.position.copy(curve.getPointAt(Math.min(0.9, 0.1 + k * 0.12)));
+      knot.position.copy(ends ? pointAlong(path, at(k) * along).point : curve.getPointAt(at(k)));
       g.add(knot);
     }
+    // Beads follow the last knot.
+    beadsAlong(g, path, beads, rc, (knots ? at(knots) * along : 0) + rc * 8);
   });
+  if (ends) {
+    const closure = addClosure(g, { kind: strap.closure, left: halves[0].at(-1), right: halves[1].at(-1), scale: claspScale(thickness), material: ctx.material(ctx.metal), cord: { radius: rc, material: mat } });
+    g.userData.loop = { length: pathLength(halves[0]) + pathLength(halves[1]) + closure.span, closure: closure.at };
+  }
   g.userData.noFrame = true;
   return g;
 };
@@ -395,6 +481,7 @@ export function arrange(layout, setting, findingParts, ctx) {
   const build = (p, box) => {
     const lbl = label(p, layout);
     const r = reader(p, lbl, ctx.error);
+    out.label = lbl;
     const obj = findings[p.type](r, ctx, box, out);
     obj.userData.partLabel = lbl;
     obj.userData.partType = p.type;
@@ -484,12 +571,17 @@ function arrangeThreaded(layout, setting, parts, ctx, root) {
       const stone = threadStone(p, r, ctx, lbl);
       if (!stone) continue;
       if (p.type === 'chain-through') {
-        const opts = { style: r.str('style', 'cable', ['cable', 'rope', 'box']), link: r.num('link', 1.2, 0.4, 8), side: r.str('side', 'front', ['front', 'back']) };
+        const opts = { style: r.str('style', 'cable', ['cable', 'rope', 'box']), link: r.num('link', 1.2, 0.4, 8), side: r.str('side', 'front', ['front', 'back']), ...strapOf(r, lbl, ctx, ['clasp', 'none']) };
         add(chainThrough(stone, opts, ctx.material(r.raw('material'), ctx.metal)), lbl, p);
       } else {
-        const color = r.str('color', 'black', ['red', 'black', 'brown', 'gold', 'green', 'white']);
-        const opts = { thickness: r.num('thickness', 1.5, 0.4, 5), wraps: r.int('wraps', 2, 0, 4), turns: r.int('turns', 3, 1, 8) };
-        add(cordLoop(stone, opts, ctx.material(`cord-${color}`)), lbl, p);
+        const color = r.str('color', 'black', catalog.cords.colours);
+        const kind = r.str('kind', 'satin', catalog.cords.kinds);
+        const thickness = r.num('thickness', 1.5, 0.4, 5);
+        const opts = {
+          thickness, wraps: r.int('wraps', 2, 0, 4), turns: r.int('turns', 3, 1, 8), knot: r.str('knot', 'wrap', ['wrap', 'flat', 'snake', 'button']),
+          beads: beadsOf(r, lbl, ctx, thickness, true), ...strapOf(r, lbl, ctx, ['sliding-knot', 'clasp', 'none']), metal: ctx.material(ctx.metal),
+        };
+        add(cordLoop(stone, opts, ctx.material(cordSpec(color, kind))), lbl, p);
       }
       finishPart(p, r, lbl, ctx);
     }
@@ -517,7 +609,7 @@ function arrangeThreaded(layout, setting, parts, ctx, root) {
   const sbox = new THREE.Box3().setFromObject(stone.object);
   pivot.position.y = b + 0.3 - sbox.min.y;
 
-  const tmat = tr.str('material', 'cord-red', ['cord-red', 'cord-black', 'cord-brown', 'cord-gold', 'cord-green', 'cord-white', ...metalNames()]);
+  const tmat = tr.str('material', 'cord-red', [...catalog.cords.colours.map((c) => `cord-${c}`), ...metalNames()]);
   const isWire = !tmat.startsWith('cord-');
   const opts = { thickness: tr.num('thickness', isWire ? 0.6 : 0.8, 0.2, 3) };
   const bead = tr.raw('bead');
@@ -550,20 +642,107 @@ function arrangeThreaded(layout, setting, parts, ctx, root) {
     if (lift > 0) { pivot.position.y += lift; ends = place(); }
     return bandPath(ends[0], ends[1], a, b, clear);
   };
+  // A closure sits under the wrist, at the lowest point of the band. A clasp parts the band there;
+  // a sliding knot is a sleeve over it with two tails.
+  const closure = br.str('closure', 'none', ['sliding-knot', 'clasp', 'none']);
+  const parted = (line, before, after) => {
+    const dense = resample3(line, 0.1);
+    const low = dense.reduce((best, p, i) => (p.y < dense[best].y ? i : best), 0);
+    const tangent = dense[Math.min(dense.length - 1, low + 5)].clone().sub(dense[Math.max(0, low - 5)]).normalize();
+    return { dense, low, tangent, first: dense.slice(0, Math.max(2, low - Math.round(before / 0.1) + 1)), second: dense.slice(Math.min(dense.length - 2, low + Math.round(after / 0.1))) };
+  };
+  // Turns an object built along +X to lie along the band at its lowest point, its top away from the wrist.
+  const under = (obj, at, tangent) => {
+    const down = new THREE.Vector3(0, -1, 0).addScaledVector(tangent, tangent.y).normalize();
+    obj.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(tangent, down, new THREE.Vector3().crossVectors(tangent, down)));
+    obj.position.copy(at);
+    return obj;
+  };
+  // A stretch of the band's line (dense points, 0.1 mm apart) moved sideways along the arm by `shift`.
+  const alongside = (dense, from, to, shift) => {
+    const pts = [];
+    const step = from <= to ? 8 : -8;
+    for (let i = from; step > 0 ? i <= to : i >= to; i += step) pts.push(dense[THREE.MathUtils.clamp(i, 0, dense.length - 1)].clone().setX(shift));
+    return pts;
+  };
   let band;
+  let closed = null;
   if (bandPart.type === 'braided-band') {
-    const color = br.str('color', 'red', ['red', 'black', 'brown', 'gold', 'green', 'white']);
+    const color = br.str('color', 'red', catalog.cords.colours);
+    const kind = br.str('kind', 'satin', catalog.cords.kinds);
     const width = br.num('width', 4, 1.5, 12);
     const th = br.num('thickness', 2, 0.8, 5);
-    band = braidedBand(startAt(th / 2 + 0.2), width, th, ctx.material(`cord-${color}`), { inset: built.beadRadius });
+    const mat = ctx.material(cordSpec(color, kind));
+    const line = startAt(th / 2 + 0.2);
+    if (closure === 'none') band = braidedBand(line, width, th, mat, { inset: built.beadRadius });
+    else {
+      band = new THREE.Group();
+      const scale = claspScale(width * 0.4);
+      const capLen = 3;
+      const cut = closure === 'clasp' ? parted(line, CLASP_SPAN.left * scale + capLen / 2, CLASP_SPAN.right * scale + capLen / 2) : parted(line, 0, 0);
+      closed = cut.dense[cut.low].clone();
+      if (closure === 'clasp') {
+        const metal = ctx.material(ctx.metal);
+        // Each half narrows into an end cap, as a cord glued into a cap does.
+        for (const half of [cut.first, cut.second]) band.add(braidedBand(half, width, th, mat, { inset: built.beadRadius }));
+        for (const end of [cut.first.at(-1), cut.second[0]]) {
+          band.add(under(mesh(new THREE.CylinderGeometry(Math.max(width * 0.3, th * 0.6), Math.max(width * 0.3, th * 0.6), capLen, 20).rotateZ(Math.PI / 2), metal), end, cut.tangent));
+        }
+        band.add(under(claspGroup(metal, scale), closed, cut.tangent));
+      } else {
+        band.add(braidedBand(line, width, th, mat, { inset: built.beadRadius }));
+        // The sleeve: a wider knotted section over the two ends, which slide inside it.
+        const reach = Math.round(7 / 0.1);
+        const sleeve = cut.dense.slice(Math.max(0, cut.low - reach), cut.low + reach + 1);
+        band.add(braidedBand(sleeve, width * 1.35, th * 1.5, mat));
+        // The two tails come out of opposite ends of the sleeve and lie along the band, one on each
+        // side of it, so nothing hangs below the sleeve (the piece can rest on a surface).
+        const r0 = Math.max(0.4, th * 0.3);
+        for (const dir of [-1, 1]) {
+          const tail = alongside(cut.dense, cut.low + dir * (reach - 20), cut.low + dir * (reach + 130), dir * (width * 0.5 + r0 * 0.9));
+          band.add(mesh(cordTube(tail, r0), mat));
+          const stop = mesh(new THREE.SphereGeometry(r0 * 1.7, 16, 12), mat);
+          stop.position.copy(tail.at(-1));
+          band.add(stop);
+        }
+      }
+    }
   } else {
     const style = br.str('style', 'cable', ['cable', 'rope', 'box']);
     const link = br.num('link', 1.6, 0.6, 6);
+    const mat = ctx.material(br.raw('material'), ctx.metal);
     const path = resample3(startAt(chainRadius(link, style) + 0.05), 0.1);
     // The first link hooks into the bead instead of starting at its centre.
     const skip = Math.round((built.beadRadius + link * 0.3) / 0.1);
-    band = chainLinks(path.slice(skip, path.length - skip), link, ctx.material(br.raw('material'), ctx.metal), style, { hint: new THREE.Vector3(0, 1, 0) });
+    const line = path.slice(skip, path.length - skip);
+    if (closure === 'none') band = chainLinks(line, link, mat, style, { hint: new THREE.Vector3(0, 1, 0) });
+    else {
+      band = new THREE.Group();
+      const scale = claspScale(link);
+      const cut = closure === 'clasp' ? parted(line, CLASP_SPAN.left * scale, CLASP_SPAN.right * scale) : parted(line, 0, 0);
+      closed = cut.dense[cut.low].clone();
+      if (closure === 'clasp') {
+        for (const half of [cut.first, cut.second]) band.add(chainLinks(half, link, mat, style, { hint: new THREE.Vector3(0, 1, 0) }));
+        band.add(under(claspGroup(mat, scale), closed, cut.tangent));
+      } else {
+        band.add(chainLinks(line, link, mat, style, { hint: new THREE.Vector3(0, 1, 0) }));
+        // A slider bead over both ends of the chain, each end hanging from it with a small ball.
+        const size = link * 2.6;
+        band.add(under(mesh(beadGeometry('barrel', size, chainRadius(link, style) * 1.05).rotateZ(Math.PI / 2), mat), closed, cut.tangent));
+        // The two ends of the chain run on from the slider along the band, one on each side of it,
+        // each ending in a small ball.
+        const off = chainRadius(link, style) * 1.9;
+        for (const dir of [-1, 1]) {
+          const tail = alongside(cut.dense, cut.low + dir * 10, cut.low + dir * 140, dir * off);
+          band.add(chainLinks(tail, link * 0.8, mat, style, { hint: new THREE.Vector3(0, 1, 0) }));
+          const stop = mesh(new THREE.SphereGeometry(link * 0.6, 16, 12), mat);
+          stop.position.copy(tail.at(-1));
+          band.add(stop);
+        }
+      }
+    }
   }
+  if (closed) band.userData.closure = { kind: closure, at: closed };
   band.userData.noFrame = true;
   add(band, bl, bandPart);
   finishPart(bandPart, br, bl, ctx);
