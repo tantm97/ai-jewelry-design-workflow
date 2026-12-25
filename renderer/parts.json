@@ -1,7 +1,7 @@
 {
   "version": 1,
   "layouts": ["pendant", "necklace", "charm", "ring", "earring", "bracelet", "bangle", "brooch", "hair-pin"],
-  "views": ["front", "three-quarter", "side", "back", "top"],
+  "views": ["front", "three-quarter", "side", "back", "top", "whole"],
   "parts": {
     "cabochon": { "group": "stone", "summary": "Domed stone with a flat back. shape: oval|round|pear|marquise|cushion|rectangle|octagon|photo; length, width, height (mm); position, rotation.", "params": ["material", "shape", "length", "width", "height", "position", "rotation"] },
     "donut": { "group": "stone", "summary": "Disc with a centre hole (peace buckle, bi). outer, inner, thickness (mm); position, rotation.", "params": ["material", "outer", "inner", "thickness", "position", "rotation"] },
@@ -23,8 +23,8 @@
     "accent-row": { "group": "ornament", "summary": "Row of small stones along an outline arc. around, from, to (degrees), size, gap, count, gem.", "params": ["around", "material", "from", "to", "size", "gap", "count", "gem"] },
     "bail": { "group": "finding", "summary": "Hanger at the top. style: loop|tube|v; size.", "params": ["material", "style", "size"] },
     "jump-ring": { "group": "finding", "summary": "Small ring at the top. size, thickness.", "params": ["material", "size", "thickness"] },
-    "chain": { "group": "finding", "summary": "Chain from the bail out of frame. style: cable|rope|box; link.", "params": ["material", "style", "link"] },
-    "cord": { "group": "finding", "summary": "Cord from the bail out of frame. thickness, color, knots.", "params": ["thickness", "color", "knots"] },
+    "chain": { "group": "finding", "summary": "Chain from the bail. style: cable|rope|box; link. With length (worn length, mm) it closes into a loop with a closure: clasp|none; without, it runs out of frame.", "params": ["material", "style", "link", "length", "closure"] },
+    "cord": { "group": "finding", "summary": "Cord from the bail. thickness, color, kind: satin|waxed|cotton|leather, knots, beads (list of {size, material, shape, on}). With length (worn length, mm) it closes into a loop with a closure: sliding-knot|clasp|none; without, it runs out of frame.", "params": ["thickness", "color", "kind", "knots", "beads", "length", "closure"] },
     "ring-shank": { "group": "finding", "summary": "Ring band. inner (mm, default 17), width, thickness, profile: comfort|flat|knife, taper, split.", "params": ["material", "inner", "width", "thickness", "profile", "taper", "split"] },
     "bangle-band": { "group": "finding", "summary": "Bangle band (metal or stone material). inner, width, thickness, profile, taper, split.", "params": ["material", "inner", "width", "thickness", "profile", "taper", "split"] },
     "bracelet-chain": { "group": "finding", "summary": "Chain bracelet loop. inner, link, style: cable|rope|box.", "params": ["material", "inner", "link", "style"] },
@@ -32,16 +32,13 @@
     "stud-post": { "group": "finding", "summary": "Earring post behind the piece (replaces the hook). length.", "params": ["material", "length"] },
     "brooch-pin": { "group": "finding", "summary": "Pin and catch on the back. length.", "params": ["material", "length"] },
     "hair-stick": { "group": "finding", "summary": "Tapered hair pin below the piece. length.", "params": ["material", "length"] },
-    "chain-through": { "group": "finding", "summary": "Chain through a holed stone; the stone hangs on it (no bail). around; style: cable|rope|box; link (mm); side: front|back (strand that crosses the face).", "params": ["around", "material", "style", "link", "side"] },
-    "cord-loop": { "group": "finding", "summary": "Cord folded through the hole in a lark's head with wrapped knots above. around; color; thickness (mm); wraps (0-4); turns per knot (1-8, default 3).", "params": ["around", "color", "thickness", "wraps", "turns"] },
+    "chain-through": { "group": "finding", "summary": "Chain through a holed stone; the stone hangs on it (no bail). around; style: cable|rope|box; link (mm); side: front|back (strand that crosses the face). With length (worn length, mm) it closes into a loop with a closure: clasp|none.", "params": ["around", "material", "style", "link", "side", "length", "closure"] },
+    "cord-loop": { "group": "finding", "summary": "Cord folded through the hole in a lark's head with knots above. around; color; kind: satin|waxed|cotton|leather; thickness (mm); knot: wrap|flat|snake|button; wraps (number of knots, 0-4); turns per knot (1-8, default 3); beads (list of {size, material, shape, on}). With length (worn length, mm) it closes into a loop with a closure: sliding-knot|clasp|none.", "params": ["around", "color", "kind", "thickness", "knot", "wraps", "turns", "beads", "length", "closure"] },
     "bracelet-thread": { "group": "finding", "summary": "Bracelet: cord or metal wire looped through the hole round each side bar, out to spacer beads. around; material: cord-<colour>|<metal>; thickness; bead: {size, material}.", "params": ["around", "material", "thickness", "bead"] },
-    "braided-band": { "group": "finding", "summary": "Bracelet band of braided (macrame) cord from bead to bead round the wrist. color; width; thickness; inner (wrist, mm).", "params": ["color", "width", "thickness", "inner"] },
-    "chain-band": { "group": "finding", "summary": "Bracelet band of fine chain from bead to bead round the wrist. style: cable|rope|box; link; inner (wrist, mm).", "params": ["material", "style", "link", "inner"] }
+    "braided-band": { "group": "finding", "summary": "Bracelet band of braided (macrame) cord from bead to bead round the wrist. color; kind: satin|waxed|cotton|leather; width; thickness; inner (wrist, mm); closure under the wrist: sliding-knot|clasp|none.", "params": ["color", "kind", "width", "thickness", "inner", "closure"] },
+    "chain-band": { "group": "finding", "summary": "Bracelet band of fine chain from bead to bead round the wrist. style: cable|rope|box; link; inner (wrist, mm); closure under the wrist: sliding-knot|clasp|none.", "params": ["material", "style", "link", "inner", "closure"] }
   },
-  "metals": ["gold-18k-yellow", "gold-18k-rose", "gold-18k-white", "gold-14k-yellow", "gold-24k", "platinum", "silver-925"],
-  "stones": [
-    "jade-apple-green", "jade-imperial-green", "jade-icy", "jade-lavender", "jade-yellow", "jade-honey", "jade-black",
-    "jade-white", "jade-multicolor", "nephrite-white", "nephrite-green",
-    "diamond", "ruby", "sapphire", "emerald", "pearl", "onyx", "turquoise", "coral", "amber"
-  ]
+  "metals": ["gold-18k-yellow", "gold-18k-rose", "gold-18k-white", "gold-14k-yellow", "gold-24k", "platinum", "silver-925", "steel-316l"],
+  "cords": {"colours": ["red", "black", "brown", "gold", "green", "white", "wine", "navy", "coffee", "beige", "grey", "pink", "purple", "yellow", "orange", "teal"], "kinds": ["satin", "waxed", "cotton", "leather"]},
+  "stones": ["jade-apple-green", "jade-imperial-green", "jade-icy", "jade-lavender", "jade-yellow", "jade-honey", "jade-black", "jade-white", "jade-multicolor", "nephrite-white", "nephrite-green", "diamond", "ruby", "sapphire", "emerald", "pearl", "onyx", "turquoise", "coral", "amber"]
 }

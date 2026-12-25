@@ -16,7 +16,8 @@
   ],
   "complexity": "low",
   "manufacturing": [
-    "No drilling or bezel: the wrap holds the stone."
+    "No drilling or bezel: the wrap holds the stone.",
+    "Cord 650 mm worn length with a double sliding knot."
   ],
   "limitations": [],
   "preservation": "creative",
@@ -49,7 +50,8 @@
         "type": "cord",
         "color": "black",
         "thickness": 1.4,
-        "knots": 0
+        "knots": 0,
+        "length": 650
       }
     ]
   },

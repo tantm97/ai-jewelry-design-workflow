@@ -1,0 +1,55 @@
+{
+  "name": "Donut on a Steel Chain Bracelet",
+  "category": "bracelet",
+  "style": "minimal, everyday",
+  "materials": [
+    "stainless steel 316L chain and beads",
+    "jadeite donut"
+  ],
+  "stone_shapes": [
+    "donut"
+  ],
+  "rationale": "A small donut held by steel wire to two steel beads on a fine steel chain that closes with a lobster clasp: everything but the stone is stock hardware.",
+  "features": [
+    "wire through the hole to spacer beads",
+    "fine cable chain",
+    "lobster clasp under the wrist"
+  ],
+  "complexity": "low",
+  "manufacturing": [
+    "Ready-made 1.6 mm steel cable chain, 3.5 mm beads and lobster clasp; wire 0.6 mm.",
+    "Wrist 176 mm (inner 56)."
+  ],
+  "limitations": [],
+  "preservation": "creative",
+  "parents": [],
+  "model": {
+    "layout": "bracelet",
+    "metal": "steel-316l",
+    "parts": [
+      {
+        "id": "buckle",
+        "type": "donut",
+        "outer": 14,
+        "inner": 4,
+        "thickness": 3.5,
+        "material": "jade-apple-green"
+      },
+      {
+        "type": "bracelet-thread",
+        "material": "steel-316l",
+        "thickness": 0.6,
+        "bead": {
+          "size": 3.5
+        }
+      },
+      {
+        "type": "chain-band",
+        "style": "cable",
+        "link": 1.6,
+        "closure": "clasp"
+      }
+    ]
+  },
+  "id": "donut-steel-clasp-bracelet"
+}

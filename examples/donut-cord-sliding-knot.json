@@ -1,0 +1,67 @@
+{
+  "name": "Donut on a Wine Cord with a Silver Bead",
+  "category": "necklace",
+  "style": "traditional, everyday",
+  "materials": [
+    "wine satin cord 1.5 mm",
+    "silver 925 spacer bead",
+    "jadeite donut"
+  ],
+  "stone_shapes": [
+    "donut"
+  ],
+  "rationale": "The cord is folded through the hole, passes through one silver bead and is held by a flat macrame knot; two small beads sit on the strands and a double sliding knot adjusts the length.",
+  "features": [
+    "lark's head through the hole",
+    "silver spacer bead on the stem",
+    "flat macrame knot",
+    "double sliding knot"
+  ],
+  "complexity": "low",
+  "manufacturing": [
+    "Cord 1.5 mm, 620 mm worn length, adjustable by the sliding knots.",
+    "Stem bead 6 mm with a bore of at least 3.2 mm (two strands); strand beads 4 mm with a bore of at least 1.6 mm.",
+    "No drilling, glue or metal on the stone."
+  ],
+  "limitations": [
+    "The flat knot is drawn as a knotted section, not tied strand by strand."
+  ],
+  "preservation": "creative",
+  "parents": [],
+  "model": {
+    "layout": "necklace",
+    "metal": "silver-925",
+    "parts": [
+      {
+        "id": "buckle",
+        "type": "donut",
+        "outer": 25,
+        "inner": 6,
+        "thickness": 4.5,
+        "material": "jade-apple-green"
+      },
+      {
+        "type": "cord-loop",
+        "color": "wine",
+        "thickness": 1.5,
+        "knot": "flat",
+        "wraps": 1,
+        "turns": 4,
+        "beads": [
+          {
+            "size": 6,
+            "material": "silver-925"
+          },
+          {
+            "size": 4,
+            "material": "silver-925",
+            "on": "strands"
+          }
+        ],
+        "length": 620,
+        "closure": "sliding-knot"
+      }
+    ]
+  },
+  "id": "donut-cord-sliding-knot"
+}

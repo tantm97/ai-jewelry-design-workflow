@@ -18,7 +18,8 @@
   ],
   "complexity": "low",
   "manufacturing": [
-    "Macrame square-knot band; adjustable sliding knot underneath (outside the view)."
+    "Macrame square-knot band; adjustable sliding knot underneath (outside the view).",
+    "Closed under the wrist by a sliding knot sleeve; wrist 176 mm (inner 56)."
   ],
   "limitations": [
     "The sliding knot is not drawn."
@@ -50,7 +51,8 @@
         "type": "braided-band",
         "color": "red",
         "width": 3.8,
-        "thickness": 2
+        "thickness": 2,
+        "closure": "sliding-knot"
       }
     ]
   },

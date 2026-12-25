@@ -42,9 +42,10 @@ spec in a session.
 |---|---|
 | Projects | `jdw project list` · `jdw project new "<title>" --language en\|vi [--id <short-id>]` · `jdw project show <p>` · `jdw project language <p> vi` |
 | Images | `jdw source add <p> <file> --role stone\|structure\|style\|material\|element\|design [--size 20x15x7] [--size-assumed] [--note "..."] [--stone cx,cy,rx,ry[,deg]] [--hole cx,cy,rx,ry] [--check]` · `jdw source set <p> S1 --size 22x22x5 --size-measured`. Sizes in mm: `15` (diameter), `LxW` or `LxWxH` |
+| Components | `jdw catalog list [--kind bead] [--all]` · `jdw catalog show K3` · `jdw catalog add --kind mount\|bead\|charm\|clasp\|cord\|chain\|finding\|other --name "..." [--material "silver 925"] [--size 4\|12x6\|20x15x7] [--photo <file>] [--note "..."]` · `jdw catalog set K3 [--name] [--material] [--size] [--note]` · `jdw catalog retire K3` (the maker's stock, shared by every project; no project argument) |
 | Draft check | `jdw preview <p> <draft.json>... [--view front --view three-quarter]` → PNGs in `<p>/drafts/previews/` |
 | Round, concepts | `jdw round new <p> --request "<what the user asked>" [--from <round>]` (only just before adding) · `jdw concept add <p> --round <n> <draft.json>...` (all or nothing; ids R<n>-01…) · `jdw concept show <p> R1-02` |
-| Render | `jdw render <p> [--round n] [--concept R1-02] [--view front --view side]` (views: front, three-quarter, side, back, top) |
+| Render | `jdw render <p> [--round n] [--concept R1-02] [--view front --view side]` (views: front, three-quarter, side, back, top, whole; `whole` shows the entire piece with its strap and closure) |
 | Showcase | `jdw showcase <p> --concept R1-02 --scene bokeh-blue [--scene wrist] [--size 1200] [--samples 256]` (path-traced product photo, ~2 min each; run in the background) |
 | Gallery | `jdw gallery <p> --open` (run in the background; it keeps serving) |
 | Feedback | arrives by itself with the user's next message · `jdw feedback <p> --last` (the most recent feedback and whether it was delivered) · `jdw feedback <p> --mark-delivered` |
@@ -99,6 +100,10 @@ Projects live in `./jewelry-projects/` of the folder Claude Code runs in.
   suitable (a 15 mm donut suits a bracelet, a 30 mm one does not), ask for it once, in that same
   message, and continue with the assumption: never ask at the end of a round. The real size given
   later: `jdw source set <p> S1 --size 22x22x5 --size-measured`, then say which concepts it changes.
+- **Wearing length.** A strap is drawn to a length: a necklace or corded pendant needs its worn length
+  (mm, round the whole loop), a bracelet the wrist. Not given: assume one (cord 620 adjustable, chain
+  450, wrist 160 mm = `inner` 51), state it in the step 4 message and list it in every concept's
+  `limitations`, exactly as for the stone's size. See [spec-format](references/spec-format.md) §Straps.
 - Several stones in one photo: ask which one when the request does not say. Each hint on the same photo
   makes its own source (S1, S2…).
 - Describe what you see in the stone (shape, colour distribution, texture, translucency, marks,
@@ -115,6 +120,20 @@ Projects live in `./jewelry-projects/` of the folder Claude Code runs in.
 
 ### 4. Plan the round, then tell the user
 
+**Read the maker's components first**: `jdw catalog list`. These are the mounts, beads, charms,
+clasps, cords and chains the maker has in stock; a design built from them can be made now.
+
+- Use a catalogue item wherever one fits, and draw it at the item's size (copy `size_mm` into the
+  part: a 4 mm bead `K1` is a bead of `size` 4 in the item's metal). List every item used under the
+  card's `components` with its quantity and what it is for.
+- Every metal part that is **not** a catalogue item goes under `custom_work` ("silver bezel for the
+  20 x 15 mm oval"): it has to be made for this piece. Never present custom work as stock, or stock as
+  custom work.
+- Empty catalogue: say once, in the pre-draft message, that the maker's components can be registered
+  with `jdw catalog add` (offer to do it from a list or photos the user gives), and go on without
+  waiting. Register, change or retire an item only when the user asks; item names and materials are
+  the user's words.
+
 1. Follow [references/exploration.md](references/exploration.md): fill the diversity matrix and run
    the self-critique, both silently. Knowledge, loaded only when the round needs it:
    [jadeite](references/knowledge/jadeite.md), [settings](references/knowledge/settings.md),
@@ -130,7 +149,8 @@ Projects live in `./jewelry-projects/` of the folder Claude Code runs in.
 1. Write one draft per concept to `jewelry-projects/<p>/drafts/round-<n>/<slug>.json`, `<n>` being
    the round to come (one more than the last in `jdw project show`). Format and the list of example
    specs: [spec-format](references/spec-format.md).
-2. `jdw preview <p> <drafts...>`; with a photo stone add `--view front --view three-quarter`. Fix
+2. `jdw preview <p> <drafts...>`; with a photo stone add `--view front --view three-quarter`; with a
+   strap that has a `length` add `--view whole` (the closure is only in that view). Fix
    every `spec_errors` entry (an unknown or misspelt parameter is one) and every `construction`
    entry (a part that does not touch the piece, with its gap in mm), then preview again.
 3. **Review call 1**: the **`jewelry-design:visual-reviewer`** agent (not another plugin's reviewer),
@@ -147,7 +167,7 @@ Projects live in `./jewelry-projects/` of the folder Claude Code runs in.
 6. `jdw round new <p> --request "..."` (`--from <n>` when refining), then
    `jdw concept add <p> --round <n> <drafts...>`, then `jdw render <p> --round <n>`. The round is
    created only now, so a redirect leaves no empty round. `concept add` refuses a draft not
-   previewed since its last change, one whose preview reported `spec_errors` or `construction`, a duplicate of a concept already in the round, and
+   previewed since its last change, one whose preview reported `spec_errors` or `construction`, a duplicate of a concept already in the round, a strap without a `length`, and
    `"preservation": "strict"` without a photo stone (a photo stone defaults to strict).
 
 Never end your turn or ask the user something during steps 1–6. Do not read every preview yourself
@@ -156,7 +176,9 @@ in the main conversation: the reviewer does; open one to settle a finding you do
 ### Complete, wearable pieces
 
 Every concept is a whole piece someone could wear: a necklace has its chain or cord, a bracelet its
-band, earrings their hooks. Nothing floats: the construction check enforces it.
+band, earrings their hooks. Nothing floats: the construction check enforces it. **A strap says how
+long it is and how it closes** (`length` and `closure`; a bracelet band its `closure`): a cord with a
+sliding knot, a chain with a clasp. The craftsman cuts the cord from these numbers.
 
 **Stones with a hole** (donut, bi, bead) asked for as a necklace, pendant or bracelet are threaded
 first: chain through the hole, cord in a lark's head with wrapped knots, bracelet cord or wire to gold
@@ -177,8 +199,9 @@ beads, knots, proportion).
 - **End every round with one message, in this order:** (1) the gallery address and what to do
   there: review, press **Send to Claude** (**Gửi cho Claude** in a Vietnamese project: name the label
   of the project's language), then type any message here; (2) a compact table (id, name, category,
-  one-line idea) so the user can answer in chat instead; (3) at most three caveats that affect a
-  choice (the rest are on the cards); (4) at most one question.
+  one-line idea, and what must be made specially: "stock only" or the custom work) so the user can
+  answer in chat instead; (3) at most three caveats that affect a choice (the rest are on the
+  cards); (4) at most one question.
 
 ### 7. Feedback and refinement
 
@@ -226,9 +249,11 @@ while its rim, sides, back and the light around it are reconstructed.
 - After an approval, **offer the export once**. Do not export on your own when the same feedback
   also asks for refinements: do those first.
 - Before exporting, render the views each approved concept lacks (reconstructed views):
-  `jdw render <p> --concept <id> --view front --view side --view back`, plus `--view top` for a ring.
+  `jdw render <p> --concept <id> --view front --view side --view back`, plus `--view top` for a ring
+  and `--view whole` for a piece on a cord, chain or band.
 - `jdw export <p>` writes the package in the project's language: renders, showcase images with their
-  notes, the design sheet, the stone data and the decisions. `--concept <id>` for a design that is
+  notes, the design sheet (with the catalogue components, their photos and the custom work, for the
+  craftsman), the stone data and the decisions. `--concept <id>` for a design that is
   not approved only when the user asks; say the package marks it as not decided.
 - Summarise the package and repeat that it is conceptual: dimensions are indicative and a bench
   jeweller or CAD designer must confirm construction.

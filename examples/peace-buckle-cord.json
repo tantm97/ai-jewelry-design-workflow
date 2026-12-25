@@ -17,7 +17,8 @@
   ],
   "complexity": "low",
   "manufacturing": [
-    "Bail clamps the donut rim; no drilling."
+    "Bail clamps the donut rim; no drilling.",
+    "Cord 650 mm worn length with a double sliding knot."
   ],
   "limitations": [
     "Cord knots are simplified."
@@ -45,7 +46,8 @@
         "type": "cord",
         "color": "red",
         "thickness": 1.6,
-        "knots": 2
+        "knots": 2,
+        "length": 650
       }
     ]
   },

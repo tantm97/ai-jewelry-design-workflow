@@ -282,7 +282,7 @@ pub fn decode(bytes: &[u8]) -> Result<image::DynamicImage> {
 }
 
 /// Reads and validates an image file given by the user.
-fn read_image(file: &Path) -> Result<(Vec<u8>, &'static str, image::DynamicImage)> {
+pub fn read_image(file: &Path) -> Result<(Vec<u8>, &'static str, image::DynamicImage)> {
     let meta = std::fs::metadata(file)
         .map_err(|e| JdwError::new(format!("could not read {}: {e}", file.display())))?;
     if !meta.is_file() {

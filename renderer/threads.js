@@ -110,7 +110,7 @@ function frames(points, hint) {
  * Cord swept along dense points. UVs count cord circumferences both ways, so a cord's weave has the
  * same size on every cord however long it is.
  */
-function sweptCord(points, radius, hint, around = 8) {
+export function sweptCord(points, radius, hint, around = 8) {
   const { tangents, normals } = frames(points, hint);
   const pos = [], nor = [], uv = [], index = [];
   const side = new THREE.Vector3(), d = new THREE.Vector3();
@@ -167,7 +167,7 @@ export function chainLinks(path, link, material, style = 'cable', { hint = new T
   const dense = resample3(path, link * 0.1);
   const len = dense.reduce((sum, p, i) => (i ? sum + p.distanceTo(dense[i - 1]) : 0), 0);
   // An even count closes a ring of alternating links.
-  const count = Math.min(1200, Math.max(2, Math.round(len / (link * spec.pitch) / 2) * 2));
+  const count = Math.min(1400, Math.max(2, Math.round(len / (link * spec.pitch) / 2) * 2));
   const thick = Math.max(0.1, link * spec.wire);
   const geo = style === 'box'
     ? new THREE.TorusGeometry(link * spec.ring, thick, 4, 4).rotateZ(Math.PI / 4)
@@ -219,13 +219,21 @@ export function chainThrough(stone, opts, material) {
   const hole = holeOf(stone);
   const rc = chainRadius(opts.link, opts.style);
   const g = follow(stone);
-  g.add(chainLinks(chainThroughPath(hole, rc, opts), opts.link, material, opts.style));
+  const path = chainThroughPath(hole, rc, opts);
+  g.add(chainLinks(path, opts.link, material, opts.style));
+  if (opts.length) {
+    const closure = addClosure(g, { kind: opts.closure, left: path[0], right: path[path.length - 1], scale: claspScale(opts.link), material });
+    g.userData.loop = { length: pathLength(path) + closure.span, closure: closure.at };
+  }
   g.userData.noFrame = true;
   return g;
 }
 
-/** Centre line of a chain of half-width `rc` through a hole (stone-local), back strand first. */
-export function chainThroughPath(hole, rc, { link, side = 'front' }) {
+/**
+ * Centre line of a chain of half-width `rc` through a hole (stone-local), back strand first. With
+ * `length` the two strands close over the top and end where the closure joins them.
+ */
+export function chainThroughPath(hole, rc, { link, side = 'front', length, closure = 'none' }) {
   const zc = hole.z0 + hole.depth / 2;
   const s = side === 'back' ? -1 : 1; // the side the front strand leans to
   const lean = 9; // clock angle where the chain crosses each edge of the hole
@@ -246,9 +254,17 @@ export function chainThroughPath(hole, rc, { link, side = 'front' }) {
     // Flat against the stone as far as its rim, then easing back to the middle plane.
     depth: (h) => from.z + (zc - from.z) * THREE.MathUtils.smoothstep(h, hole.outer - hole.radius + rc, height),
   });
-  const back = strand(bend[0], -s).reverse();
-  const front = strand(bend[bend.length - 1], s);
-  return smoothPath([...back, ...bend.slice(1, -1), ...front], link * 0.1, Math.min(link, round));
+  let back = strand(bend[0], -s), front = strand(bend[bend.length - 1], s);
+  if (length) {
+    const ends = closureEnds(closure, claspScale(link));
+    [back, front] = closeLoop([
+      { strand: back, side: -s, endX: -s < 0 ? ends.left : ends.right, zEnd: zc },
+      { strand: front, side: s, endX: s < 0 ? ends.left : ends.right, zEnd: zc },
+    ], length - pathLength(bend) - (ends.right - ends.left));
+  }
+  const path = smoothPath([...back.slice().reverse(), ...bend.slice(1, -1), ...front], link * 0.1, Math.min(link, round));
+  // The path runs from the left end of the closure to its right end.
+  return length && path[0].x > path[path.length - 1].x ? path.reverse() : path;
 }
 
 /** One side of a cord necklace above its last knot, for a stone of radius `outer`. */
@@ -258,7 +274,11 @@ export function cordStrand(from, side, outer) {
 
 /**
  * Cord folded through the hole (lark's head): two strands wrap the top bar side by side, rise above
- * the stone through `wraps` wrapped knots, then part and run out of the frame.
+ * the stone through beads and `wraps` knots, then part. Without a length they run out of the frame;
+ * with one they close over the top into a loop with its closure.
+ *
+ * opts: thickness, wraps, turns, knot (wrap | flat | snake | button), beads ([{ size, shape, on,
+ * material }], materials resolved), length, closure, metal (the clasp's material).
  */
 export function cordLoop(stone, opts, material) {
   const hole = holeOf(stone);
@@ -268,37 +288,276 @@ export function cordLoop(stone, opts, material) {
   const zc = hole.z0 + hole.depth / 2;
   const parts = new THREE.Group();
   for (const s of [-1, 1]) parts.add(mesh(cordTube(barLoop(hole, 0, rc, s * t), rc, true), material));
-  // Tails: from the top of the rim straight up through the knots. They part where the last knot
-  // lets them go and grow steeper, as a soft cord hangs round a neck.
+  // Tails: from the top of the rim straight up through the beads and the knots. They part where the
+  // last knot lets them go and grow steeper, as a soft cord hangs round a neck.
   const top = hole.outer + rc;
   const turns = opts.turns ?? 3;
+  const knot = opts.knot ?? 'wrap';
+  const beads = opts.beads ?? [];
+  const bundle = t + rc; // half the width of the two strands side by side
+  // Stem beads sit on the stone, one above the other.
+  let base = top;
+  for (const b of beads.filter((x) => x.on === 'stem')) {
+    const h = beadHeight(b.shape, b.size);
+    const m = mesh(beadGeometry(b.shape, b.size, bundle * 1.03), b.material);
+    m.position.set(0, base + rc * 0.15 + h / 2, zc);
+    parts.add(m);
+    base += rc * 0.15 + h;
+  }
   const tube2 = rc * 0.62; // radius of a wrapping turn: the cord is pulled tight in a knot
-  const knotLen = turns * tube2 * 2;
-  const firstGap = rc * 1.2; // the first knot sits just above the stone
+  const ball = bundle * 1.15 + rc * 0.8; // radius of a button knot
+  const knotLen = { wrap: turns * tube2 * 2, flat: turns * rc * 3.2, snake: turns * rc * 3, button: ball * 1.84 }[knot];
+  const firstGap = rc * 1.2; // the first knot sits just above the stone or the last bead
   const gapLen = rc * 3;
-  const knotsEnd = top + firstGap + opts.wraps * knotLen + Math.max(0, opts.wraps - 1) * gapLen;
-  for (const s of [-1, 1]) {
-    const start = new THREE.Vector3(s * t, top - rc * 0.5, zc);
-    const end = new THREE.Vector3(s * t, opts.wraps ? knotsEnd - rc * 0.8 : top + rc, zc);
-    parts.add(mesh(cordTube([start, end], rc), material));
-    // Beyond, each strand runs out of the picture: not framed.
-    const away = mesh(sweptCord(resample3(cordStrand(end, s, hole.outer), rc * 0.5), rc, new THREE.Vector3(0, 0, 1), 16), material);
+  const knotsEnd = base + firstGap + opts.wraps * knotLen + Math.max(0, opts.wraps - 1) * gapLen;
+  const stemTop = opts.wraps ? knotsEnd - rc * 0.8 : base + rc;
+  const strandBeads = beads.filter((x) => x.on === 'strands');
+  let loopLength = 0;
+  const closing = opts.length ? closureEnds(opts.closure, claspScale(opts.thickness), rc) : null;
+  const starts = [-1, 1].map((s) => new THREE.Vector3(s * t, stemTop, zc));
+  // Beyond the stem each strand runs out of the picture, or over the top to the closure: not framed.
+  let halves = [-1, 1].map((s, i) => cordStrand(starts[i], s, hole.outer));
+  if (closing) {
+    halves = closeLoop(halves.map((strand, i) => {
+      const s = i ? 1 : -1;
+      return { strand, side: s, endX: s < 0 ? closing.left : closing.right, zEnd: zc + (opts.closure === 'sliding-knot' ? s * rc * 1.02 : 0) };
+    }), opts.length - (closing.right - closing.left) - 2 * (stemTop - top));
+    loopLength = pathLength(halves[0]) + pathLength(halves[1]) + 2 * (stemTop - top);
+  }
+  [-1, 1].forEach((s, i) => {
+    parts.add(mesh(cordTube([new THREE.Vector3(s * t, top - rc * 0.5, zc), starts[i]], rc), material));
+    const path = halves[i];
+    const dense = resample3(closing ? withTail(path, opts.closure, s) : path, rc * 0.5);
+    const away = new THREE.Group();
+    away.add(mesh(sweptCord(dense, rc, new THREE.Vector3(0, 0, 1), 16), material));
+    beadsAlong(away, path, strandBeads, rc, rc * 8);
     away.userData.noFrame = true;
     parts.add(away);
+  });
+  if (closing) {
+    const closure = addClosure(parts, { kind: opts.closure, left: halves[0].at(-1), right: halves[1].at(-1), scale: claspScale(opts.thickness), material: opts.metal, cord: { radius: rc, material } });
+    g.userData.loop = { length: loopLength + closure.span, closure: closure.at };
   }
-  // Wrapped knots: tight coils around the pair of strands.
   for (let k = 0; k < opts.wraps; k++) {
-    const y0 = top + firstGap + k * (knotLen + gapLen);
-    for (let i = 0; i < turns; i++) {
-      // Inner edge of each turn presses 0.1 rc into the strands it binds.
-      const ring = mesh(new THREE.TorusGeometry(t + rc + tube2 - rc * 0.1, tube2, 12, 36), material);
-      ring.rotation.x = Math.PI / 2;
-      ring.position.set(0, y0 + tube2 + i * tube2 * 2, zc);
-      parts.add(ring);
+    const y0 = base + firstGap + k * (knotLen + gapLen);
+    if (knot === 'wrap') {
+      // Wrapped knot: tight coils around the pair of strands.
+      for (let i = 0; i < turns; i++) {
+        // Inner edge of each turn presses 0.1 rc into the strands it binds.
+        const ring = mesh(new THREE.TorusGeometry(t + rc + tube2 - rc * 0.1, tube2, 12, 36), material);
+        ring.rotation.x = Math.PI / 2;
+        ring.position.set(0, y0 + tube2 + i * tube2 * 2, zc);
+        parts.add(ring);
+      }
+    } else if (knot === 'button') {
+      parts.add(buttonKnot(new THREE.Vector3(0, y0 + knotLen / 2, zc), bundle * 1.15, rc * 0.8, material));
+    } else {
+      // A sinnet of square knots tied round the two strands: flat, or as thick as wide (snake).
+      const width = knot === 'flat' ? bundle * 3.4 : bundle * 2.7;
+      const thick = knot === 'flat' ? rc * 3.8 : bundle * 2.7;
+      parts.add(braidedBand([new THREE.Vector3(0, y0, zc), new THREE.Vector3(0, y0 + knotLen, zc)], width, thick, material));
     }
   }
   g.add(parts);
   return g;
+}
+
+/** A ball knot (button knot) at `centre`: a core with three bands of cord crossing over it. */
+export function buttonKnot(centre, radius, tubeRadius, material) {
+  const g = new THREE.Group();
+  g.add(mesh(new THREE.SphereGeometry(radius * 0.98, 24, 16), material));
+  for (const axis of [[1, 0.35, 0], [-0.5, 0.35, 0.87], [-0.5, 0.35, -0.87]]) {
+    const ring = mesh(new THREE.TorusGeometry(radius, tubeRadius, 12, 36), material);
+    ring.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), new THREE.Vector3(...axis).normalize());
+    g.add(ring);
+  }
+  g.position.copy(centre);
+  return g;
+}
+
+/** Length of a polyline (mm). */
+export function pathLength(points) {
+  let len = 0;
+  for (let i = 1; i < points.length; i++) len += points[i].distanceTo(points[i - 1]);
+  return len;
+}
+
+/** The point at arc length `s` along a polyline, and the direction of the path there. */
+export function pointAlong(points, s) {
+  let at = 0;
+  for (let i = 1; i < points.length; i++) {
+    const d = points[i].distanceTo(points[i - 1]);
+    if (at + d >= s || i === points.length - 1) {
+      const f = d > 0 ? THREE.MathUtils.clamp((s - at) / d, 0, 1) : 0;
+      return { point: points[i - 1].clone().lerp(points[i], f), tangent: points[i].clone().sub(points[i - 1]).normalize() };
+    }
+    at += d;
+  }
+  return { point: points[0].clone(), tangent: new THREE.Vector3(0, 1, 0) };
+}
+
+/**
+ * The two halves of a closed strap. Each is its hanging strand (first point at the stone) as far as
+ * `keep` mm of height, so that a close-up of the stone does not change, then an arc over the top that
+ * ends level at its `endX`, where the closure sits. Both arcs end at the same height, which is solved
+ * so that the two halves together measure `total` mm. `halves`: [{ strand, side, endX, zEnd }, …].
+ */
+export function closeLoop(halves, total, { keep = 40 } = {}) {
+  const parts = halves.map(({ strand, side, endX = 0, zEnd }) => {
+    const kept = strand.filter((p) => p.y - strand[0].y <= keep);
+    const p0 = kept[kept.length - 1];
+    const tangent = p0.clone().sub(kept[kept.length - 2]).normalize();
+    const arc = (top) => {
+      const rise = Math.max(1, top - p0.y);
+      // Wider with height, as far as the sides of a neck.
+      const w = Math.min(70, Math.abs(p0.x) + rise * 0.3);
+      return new THREE.CubicBezierCurve3(
+        p0, p0.clone().addScaledVector(tangent, rise * 0.5),
+        new THREE.Vector3(side * w, top, zEnd ?? p0.z), new THREE.Vector3(endX, top, zEnd ?? p0.z),
+      ).getSpacedPoints(160);
+    };
+    return { kept, arc, from: p0.y };
+  });
+  const measure = (top) => parts.reduce((sum, h) => sum + pathLength(h.kept) + pathLength(h.arc(top)), 0);
+  let lo = Math.max(...parts.map((h) => h.from)) + 2, hi = lo + 1500;
+  for (let i = 0; i < 48; i++) {
+    const mid = (lo + hi) / 2;
+    if (measure(mid) < total) lo = mid; else hi = mid;
+  }
+  return parts.map((h) => [...h.kept, ...h.arc((lo + hi) / 2).slice(1)]);
+}
+
+// A lobster clasp with its ring, built along +X: the ring's far side is at -left, the swivel's end
+// at +right (mm, for scale 1).
+const CLASP = { left: 4.3, right: 6.5 };
+// A cord's end is glued into a cap this many cord radii long.
+const CAP = 4;
+// Sliding knot: the two ends run side by side over this length (mm), with tails beyond the knots.
+const OVERLAP = 30, TAIL = 6, LEAD = 2; // LEAD: straight cord before the first knot
+
+/** Size of a clasp for a chain link or cord of this size (mm). */
+export function claspScale(size) {
+  return THREE.MathUtils.clamp(size * 0.6, 0.7, 1.4);
+}
+
+/** Where the two halves of a strap end, as x from the middle of the closure (`cordRadius`: end caps). */
+export function closureEnds(kind, scale, cordRadius = 0) {
+  // The arcs of a sliding knot end level at the outer ends of the overlap; the cords cross it straight.
+  if (kind === 'sliding-knot') return { left: -(OVERLAP / 2 + LEAD), right: OVERLAP / 2 + LEAD };
+  if (kind !== 'clasp') return { left: 0, right: 0 };
+  const cap = cordRadius * CAP * 0.5; // the cord ends half-way inside its cap
+  return { left: -CLASP.left * scale - cap, right: CLASP.right * scale + cap };
+}
+
+/** A cord half continued across a sliding knot: the overlap and the tail beyond the far knot. */
+export function withTail(path, kind, side) {
+  if (kind !== 'sliding-knot') return path;
+  const end = path[path.length - 1];
+  return [...path, end.clone().add(new THREE.Vector3(-side * (OVERLAP + LEAD + TAIL), 0, 0))];
+}
+
+/** Lobster clasp and ring along +X about the origin. */
+export function claspGroup(material, scale = 1) {
+  const g = new THREE.Group();
+  const s = scale;
+  const ring = mesh(new THREE.TorusGeometry(2 * s, 0.35 * s, 10, 32), material);
+  ring.rotation.x = Math.PI / 2;
+  ring.position.x = -2.3 * s;
+  const body = mesh(new THREE.TorusGeometry(2 * s, 0.55 * s, 12, 40).scale(1.7, 1, 1), material);
+  body.position.x = 2.2 * s;
+  const trigger = mesh(new THREE.SphereGeometry(0.6 * s, 12, 8), material);
+  trigger.position.set(1.2 * s, 2.5 * s, 0);
+  const swivel = mesh(new THREE.CylinderGeometry(0.55 * s, 0.55 * s, 1.2 * s, 12).rotateZ(Math.PI / 2), material);
+  swivel.position.x = 5.9 * s;
+  g.add(ring, body, trigger, swivel);
+  return g;
+}
+
+/**
+ * Adds the closure that joins the two ends of a strap (`left` and `right`, level with each other) and
+ * returns the length it adds to the loop and its middle. `cord` ({ radius, material }) is given for a
+ * cord, which gets end caps with a clasp and wrapped knots with a sliding knot.
+ */
+export function addClosure(group, { kind, left, right, scale, material, cord }) {
+  const at = left.clone().add(right).multiplyScalar(0.5);
+  const span = right.x - left.x;
+  const c = new THREE.Group();
+  c.userData.closure = kind;
+  if (kind === 'clasp') {
+    const clasp = claspGroup(material, scale);
+    clasp.position.set(left.x + (cord ? cord.radius * CAP * 0.5 : 0) + CLASP.left * scale, at.y, at.z);
+    c.add(clasp);
+    if (cord) {
+      for (const end of [left, right]) {
+        const cap = mesh(new THREE.CylinderGeometry(cord.radius * 1.4, cord.radius * 1.4, cord.radius * CAP, 20).rotateZ(Math.PI / 2), material);
+        cap.position.copy(end);
+        c.add(cap);
+      }
+    }
+  } else if (kind === 'sliding-knot' && cord) {
+    // Each end is tied round the other strand: a wrapped knot at each end of the overlap, and a
+    // small stopper at the end of each tail.
+    const rc = cord.radius, tube2 = rc * 0.62;
+    for (const side of [-1, 1]) {
+      for (let i = 0; i < 3; i++) {
+        const turn = mesh(new THREE.TorusGeometry(rc * 2.02 + tube2 - rc * 0.1, tube2, 12, 36).rotateY(Math.PI / 2), cord.material);
+        turn.position.set(at.x + side * (OVERLAP / 2 - tube2 * 2 + i * tube2 * 2), at.y, at.z);
+        c.add(turn);
+      }
+      const stop = mesh(new THREE.SphereGeometry(rc * 1.2, 16, 12), cord.material);
+      // The strand from the left ends on the right, in its own plane, and the other way round.
+      stop.position.set(at.x + side * (OVERLAP / 2 + TAIL), at.y, (side > 0 ? left : right).z);
+      c.add(stop);
+    }
+  }
+  c.userData.noFrame = true;
+  group.add(c);
+  return { span, at };
+}
+
+/** How long a bead is along its bore (mm). */
+export function beadHeight(shape, size) {
+  return size * ({ round: 1, barrel: 1.24, disc: 0.48 }[shape] ?? 1);
+}
+
+/** A bead with a bore of radius `bore` along Y: a solid of revolution, closed through the bore. */
+export function beadGeometry(shape, size, bore) {
+  const radius = size / 2, half = beadHeight(shape, size) / 2;
+  const power = shape === 'barrel' ? 0.4 : 1;
+  const profile = [];
+  for (let i = 0; i <= 24; i++) {
+    const a = -Math.PI / 2 + (Math.PI * i) / 24;
+    // A round bead is a sphere with a bore; the others swell from the bore.
+    const r = shape === 'round' ? Math.max(bore, radius * Math.cos(a)) : bore + (radius - bore) * Math.abs(Math.cos(a)) ** power;
+    profile.push(new THREE.Vector2(r, half * Math.sin(a)));
+  }
+  profile.push(profile[0].clone()); // back down the bore
+  const g = new THREE.LatheGeometry(profile, 40);
+  // A lathe's faces follow the order of its profile: turn them outward if they came out inside out.
+  const p = g.toNonIndexed().attributes.position;
+  let volume = 0;
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+  for (let i = 0; i < p.count; i += 3) volume += a.fromBufferAttribute(p, i).dot(b.fromBufferAttribute(p, i + 1).cross(c.fromBufferAttribute(p, i + 2)));
+  if (volume < 0) {
+    const index = g.index.array;
+    for (let i = 0; i < index.length; i += 3) [index[i + 1], index[i + 2]] = [index[i + 2], index[i + 1]];
+    g.computeVertexNormals();
+  }
+  return g;
+}
+
+/** Threads `beads` on a strand, the first `from` mm along it, each turned along the strand. */
+export function beadsAlong(group, path, beads, cordRadius, from) {
+  let s = from;
+  for (const b of beads) {
+    const h = beadHeight(b.shape, b.size);
+    const { point, tangent } = pointAlong(path, s + h / 2);
+    const m = mesh(beadGeometry(b.shape, b.size, cordRadius * 1.08), b.material);
+    m.position.copy(point);
+    m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), tangent);
+    group.add(m);
+    s += h + cordRadius * 8;
+  }
 }
 
 /**

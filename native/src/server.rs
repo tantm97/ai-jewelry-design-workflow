@@ -378,7 +378,7 @@ pub fn project_file(ctx: &Ctx, rel: &str) -> Option<PathBuf> {
         "renders" => {
             let stem = name.strip_suffix(".png")?;
             let (id, view) = stem.rsplit_once('-')?;
-            let view_ok = ["front", "three", "side", "back", "top"].contains(&view);
+            let view_ok = ["front", "three", "side", "back", "top", "whole"].contains(&view);
             // "three-quarter" splits as ("R1-01-three", "quarter").
             let (id, ok) = if view == "quarter" {
                 (id.strip_suffix("-three")?, true)
@@ -403,7 +403,7 @@ pub fn rendered_views(dir: &std::path::Path, id: &str) -> Vec<String> {
         return Vec::new();
     };
     let rd = ids::round_dir(dir, r).join("renders");
-    ["three-quarter", "front", "side", "back", "top"]
+    ["three-quarter", "front", "side", "back", "top", "whole"]
         .iter()
         .filter(|v| rd.join(format!("{id}-{v}.png")).is_file())
         .map(|v| v.to_string())
@@ -1050,6 +1050,20 @@ mod tests {
         assert!(project_file(&ctx, "sources/../project.json").is_none());
         assert!(project_file(&ctx, "renders/R1-02-three-quarter.png").is_some());
         assert!(project_file(&ctx, "renders/R1-02-front.png").is_some());
+        assert!(project_file(&ctx, "renders/R1-02-whole.png").is_some());
+        // Every view `jdw render` draws is one the gallery and the export show.
+        let (dir, _) = gallery_project("gallery-views");
+        let renders = dir.join("rounds/1/renders");
+        std::fs::create_dir_all(&renders).unwrap();
+        for v in crate::render::VIEWS {
+            std::fs::write(renders.join(format!("R1-02-{v}.png")), b"png").unwrap();
+            assert!(project_file(&ctx, &format!("renders/R1-02-{v}.png")).is_some());
+        }
+        let mut shown = rendered_views(&dir, "R1-02");
+        shown.sort();
+        let mut drawn: Vec<String> = crate::render::VIEWS.iter().map(|v| v.to_string()).collect();
+        drawn.sort();
+        assert_eq!(shown, drawn);
         assert!(project_file(&ctx, "renders/R1-02-evil.png").is_none());
         assert!(project_file(&ctx, "showcase/R1-02-bokeh-blue-2.png").is_some());
         assert!(project_file(&ctx, "showcase/R1-02-evil.png").is_none());
